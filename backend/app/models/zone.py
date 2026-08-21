@@ -11,3 +11,10 @@ class Zone(db.Model):
 
     areas = db.relationship("ZoneArea", back_populates="zone", cascade="all, delete-orphan")
     agents = db.relationship("AgentProfile", back_populates="zone")
+
+    def to_dict(self):
+        return {
+            "id": self.id,
+            "name": self.name,
+            "created_at": self.created_at.isoformat(),
+        }

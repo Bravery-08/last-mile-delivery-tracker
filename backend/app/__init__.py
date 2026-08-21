@@ -18,6 +18,7 @@ def create_app(env_name="development"):
 
     from app.auth.routes import auth_bp
     from app.admin.routes import admin_bp
+    from app.admin import zones, rate_cards, cod_config  # noqa: F401 -- registers routes on admin_bp
 
     app.register_blueprint(auth_bp, url_prefix="/api/auth")
     app.register_blueprint(admin_bp, url_prefix="/api/admin")

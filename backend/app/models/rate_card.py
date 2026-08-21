@@ -15,3 +15,13 @@ class RateCard(db.Model):
     base_charge = db.Column(db.Numeric(10, 2), nullable=False)
     rate_per_kg = db.Column(db.Numeric(10, 2), nullable=False)
     updated_at = db.Column(db.DateTime, default=utcnow, onupdate=utcnow, nullable=False)
+
+    def to_dict(self):
+        return {
+            "id": self.id,
+            "order_type": self.order_type.value,
+            "zone_relation": self.zone_relation.value,
+            "base_charge": float(self.base_charge),
+            "rate_per_kg": float(self.rate_per_kg),
+            "updated_at": self.updated_at.isoformat(),
+        }

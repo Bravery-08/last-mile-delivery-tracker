@@ -1,8 +1,8 @@
 import click
 
 from app.extensions import db, bcrypt
-from app.models import User
-from app.models.enums import RoleEnum
+from app.models import User, RateCard, CODSurchargeConfig
+from app.models.enums import RoleEnum, OrderTypeEnum, ZoneRelationEnum, SurchargeTypeEnum
 
 
 def register_cli(app):
@@ -29,3 +29,37 @@ def register_cli(app):
         db.session.add(admin)
         db.session.commit()
         click.echo(f"Admin created: {email}")
+
+    @app.cli.command("seed-pricing")
+    def seed_pricing():
+        """Seed the 4 rate-card rows and 2 COD config rows with zeroed placeholders.
+
+        Safe to re-run -- skips any row that already exists, so it never overwrites
+        values an admin has since configured. Phase 3's pricing engine reads these
+        tables directly, so this needs to run before quote/confirm can be tested.
+        """
+        combos = [
+            (OrderTypeEnum.B2B, ZoneRelationEnum.intra),
+            (OrderTypeEnum.B2B, ZoneRelationEnum.inter),
+            (OrderTypeEnum.B2C, ZoneRelationEnum.intra),
+            (OrderTypeEnum.B2C, ZoneRelationEnum.inter),
+        ]
+        created = 0
+        for order_type, relation in combos:
+            exists = RateCard.query.filter_by(order_type=order_type, zone_relation=relation).first()
+            if not exists:
+                db.session.add(RateCard(
+                    order_type=order_type, zone_relation=relation,
+                    base_charge=0, rate_per_kg=0,
+                ))
+                created += 1
+
+        for order_type in (OrderTypeEnum.B2B, OrderTypeEnum.B2C):
+            if not db.session.get(CODSurchargeConfig, order_type):
+                db.session.add(CODSurchargeConfig(
+                    order_type=order_type, surcharge_type=SurchargeTypeEnum.flat, value=0,
+                ))
+                created += 1
+
+        db.session.commit()
+        click.echo(f"Seeded {created} pricing row(s) (rate cards + COD config).")

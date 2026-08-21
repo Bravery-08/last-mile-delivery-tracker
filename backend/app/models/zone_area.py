@@ -9,3 +9,10 @@ class ZoneArea(db.Model):
     area_code = db.Column(db.String(20), nullable=False, unique=True)
 
     zone = db.relationship("Zone", back_populates="areas")
+
+    def to_dict(self):
+        return {
+            "id": self.id,
+            "zone_id": self.zone_id,
+            "area_code": self.area_code,
+        }
