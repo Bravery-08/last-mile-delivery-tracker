@@ -56,3 +56,34 @@ class Order(db.Model):
         cascade="all, delete-orphan",
         order_by="OrderStatusHistory.created_at",
     )
+
+    def to_dict(self):
+        return {
+            "id": self.id,
+            "customer_id": self.customer_id,
+            "created_by": self.created_by,
+            "order_type": self.order_type.value,
+            "payment_type": self.payment_type.value,
+            "pickup_address": self.pickup_address,
+            "pickup_area_code": self.pickup_area_code,
+            "pickup_zone_id": self.pickup_zone_id,
+            "drop_address": self.drop_address,
+            "drop_area_code": self.drop_area_code,
+            "drop_zone_id": self.drop_zone_id,
+            "length_cm": self.length_cm,
+            "breadth_cm": self.breadth_cm,
+            "height_cm": self.height_cm,
+            "actual_weight_kg": self.actual_weight_kg,
+            "volumetric_weight_kg": self.volumetric_weight_kg,
+            "billed_weight_kg": self.billed_weight_kg,
+            "base_charge": float(self.base_charge),
+            "cod_surcharge": float(self.cod_surcharge),
+            "total_charge": float(self.total_charge),
+            "status": self.status.value,
+            "assigned_agent_id": self.assigned_agent_id,
+            "scheduled_delivery_date": (
+                self.scheduled_delivery_date.isoformat() if self.scheduled_delivery_date else None
+            ),
+            "created_at": self.created_at.isoformat(),
+            "updated_at": self.updated_at.isoformat(),
+        }

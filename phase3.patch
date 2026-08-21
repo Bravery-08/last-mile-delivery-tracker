@@ -1,0 +1,1137 @@
+From b82ec8ad446720cd2578b52649e1122c632476fe Mon Sep 17 00:00:00 2001
+From: Test <test@example.com>
+Date: Fri, 21 Aug 2026 05:15:39 +0000
+Subject: [PATCH] Phase 3: order creation - rate engine, quote/confirm
+ endpoints, and admin order creation/listing
+
+- app/orders/pricing.py: rate engine (zone resolution, rate-card/COD lookup,
+  price_order orchestrator). Monetary math done in Decimal throughout to
+  match the existing Numeric(10,2) columns on RateCard/CODSurchargeConfig/
+  Order -- mixing Decimal and float would raise TypeError.
+- app/orders/validation.py: single validate_order_payload() shared by every
+  order-creation entry point (customer quote, customer confirm, and admin
+  create-for-customer), using the same (clean, error) tuple convention as
+  app/admin/validation.py's parse_non_negative_number.
+- app/orders/routes.py: POST /orders/quote (customer+admin, no persistence),
+  POST /orders confirm (customer, always recomputes price server-side --
+  a client-sent base_charge/cod_surcharge/total_charge is never even read),
+  GET /orders and GET /orders/<id> (customer's own orders only).
+- app/admin/orders.py: POST /admin/orders (admin creates an order for a given
+  customer_id, reusing the identical validate_order_payload()/price_order()
+  pair the customer flow uses, so pricing can never drift between the two
+  entry points -- this is exactly what the orders.created_by column exists
+  for) and GET /admin/orders (all orders, optional ?status=/?zone_id=/
+  ?agent_id= filters).
+- app/errors.py: add PricingError + handler, same flat {"error": "..."}
+  shape as the rest of the API, registered the same way as the existing
+  HTTPException/Exception handlers.
+- app/models/order.py: add Order.to_dict(), matching the to_dict()
+  convention already used by Zone/ZoneArea/RateCard/CODSurchargeConfig.
+- app/__init__.py: register orders_bp at /api/orders; register app.admin.orders
+  alongside the other admin sub-modules (zones/rate_cards/cod_config) so its
+  routes land on admin_bp.
+- tests/conftest.py: add customer_token and seed_pricing_data fixtures.
+- tests/test_orders.py: quote/confirm/list/detail coverage, including the
+  price-spoofing-is-ignored test and the unmapped-area/missing-rate-card
+  error paths.
+- tests/test_admin_orders.py: admin create-for-customer and list/filter
+  coverage, including customer_id validation (must exist, must actually be
+  a customer), the 403 role-guard checks, and confirming admin- and
+  customer-created orders price identically.
+- README.md: document all six phase 3 endpoints (customer quote/confirm/
+  list/detail plus admin create/list) and the seed-pricing dependency;
+  correct the title/status, which had been stuck at 'Phase 1' despite
+  phase 2's admin CRUD already being in the repo.
+
+No schema changes -- the phase 1 migration already covers every column
+phase 3 needs, including orders.created_by, which this patch is the first
+to actually make use of for two different values (admin vs. customer).
+---
+ backend/README.md                  |  94 +++++++++++--
+ backend/app/__init__.py            |   4 +-
+ backend/app/admin/orders.py        | 112 +++++++++++++++
+ backend/app/errors.py              |  17 +++
+ backend/app/models/order.py        |  31 +++++
+ backend/app/orders/__init__.py     |   0
+ backend/app/orders/pricing.py      | 109 +++++++++++++++
+ backend/app/orders/routes.py       | 119 ++++++++++++++++
+ backend/app/orders/validation.py   |  61 +++++++++
+ backend/tests/conftest.py          |  48 +++++++
+ backend/tests/test_admin_orders.py | 156 +++++++++++++++++++++
+ backend/tests/test_orders.py       | 212 +++++++++++++++++++++++++++++
+ 12 files changed, 953 insertions(+), 10 deletions(-)
+ create mode 100644 backend/app/admin/orders.py
+ create mode 100644 backend/app/orders/__init__.py
+ create mode 100644 backend/app/orders/pricing.py
+ create mode 100644 backend/app/orders/routes.py
+ create mode 100644 backend/app/orders/validation.py
+ create mode 100644 backend/tests/test_admin_orders.py
+ create mode 100644 backend/tests/test_orders.py
+
+diff --git a/backend/README.md b/backend/README.md
+index c7881d9..b2134dd 100644
+--- a/backend/README.md
++++ b/backend/README.md
+@@ -1,9 +1,8 @@
+-# Delivery Management System — Phase 1
++# Delivery Management System — Phase 3
+ 
+-Schema (all 10 tables), migrations, JWT auth, and role guards. Fully implemented and
+-verified end-to-end against Postgres 16 (fresh migration → seed → tests → live HTTP
+-smoke test, all passing) — see `phase1_implementation_plan.md` for the full write-up
+-and rationale behind each design choice.
++Schema, migrations, JWT auth, and role guards (phase 1); admin CRUD for zones,
++zone-areas, rate cards, and COD config (phase 2); and now the order-creation flow --
++the rate engine, `/orders/quote`, and `/orders` confirm (phase 3).
+ 
+ ## Setup
+ 
+@@ -61,6 +60,82 @@ Postgres instead:
+ TEST_DATABASE_URL="postgresql://user:pass@localhost:5432/your_test_db" pytest tests/ -v
+ ```
+ 
++## Pricing setup (needed before quote/confirm will work)
++
++```bash
++flask seed-pricing
++```
++
++Creates the 4 rate-card rows (`B2B`/`B2C` x `intra`/`inter`) and 2 COD-config rows with
++zeroed placeholders -- safe to re-run, skips rows that already exist. An admin then sets
++real values via `PUT /api/admin/rate-cards/<id>` and `PUT /api/admin/cod-surcharge/<order_type>`.
++Until that's done, `/orders/quote` and `/orders` will return a `500` for any
++`order_type`/zone-relation combination that hasn't been priced yet -- that's deliberate,
++not a bug (see `app/orders/pricing.py`).
++
++You also need at least one zone with mapped area codes
++(`POST /api/admin/zones`, then `POST /api/admin/zones/<id>/areas`) -- `pickup_area_code`/
++`drop_area_code` on a quote or order must resolve to a zone, or the request gets a `422`.
++
++## Orders (phase 3)
++
++| Method | Path | Role | Persists? |
++|---|---|---|---|
++| POST | `/api/orders/quote` | customer, admin | No -- price preview only |
++| POST | `/api/orders` | customer | Yes -- server recomputes the price, never trusts a client-sent one |
++| GET | `/api/orders` | customer | -- lists the caller's own orders |
++| GET | `/api/orders/<id>` | customer | -- caller's own order only, 404 otherwise |
++| POST | `/api/admin/orders` | admin | Yes -- creates an order for a given `customer_id`, same pricing engine |
++| GET | `/api/admin/orders` | admin | -- all orders, optionally filtered by `?status=`, `?zone_id=`, `?agent_id=` |
++
++```bash
++curl -X POST localhost:5000/api/orders/quote -H "Authorization: Bearer <token>" \
++  -H "Content-Type: application/json" \
++  -d '{
++    "order_type": "B2C", "payment_type": "cod",
++    "pickup_address": "12 Anna Salai, Chennai", "pickup_area_code": "600001",
++    "drop_address": "45 Gandhi Rd, Chennai", "drop_area_code": "600002",
++    "length_cm": 30, "breadth_cm": 20, "height_cm": 15, "actual_weight_kg": 2
++  }'
++
++# Same body to /api/orders (no trailing "/quote") persists it once you're happy with the price.
++```
++
++`assigned_agent_id` is always `null` on a freshly confirmed order -- auto-assignment is
++phase 4. No `order_status_history` row gets written at creation either -- that's phase 5.
++
++### Admin-on-behalf-of-customer
++
++```bash
++curl -X POST localhost:5000/api/admin/orders -H "Authorization: Bearer <admin token>" \
++  -H "Content-Type: application/json" \
++  -d '{
++    "customer_id": 7,
++    "order_type": "B2C", "payment_type": "cod",
++    "pickup_address": "12 Anna Salai, Chennai", "pickup_area_code": "600001",
++    "drop_address": "45 Gandhi Rd, Chennai", "drop_area_code": "600002",
++    "length_cm": 30, "breadth_cm": 20, "height_cm": 15, "actual_weight_kg": 2
++  }'
++```
++
++`customer_id` must belong to an existing user with `role=customer` -- pointing it at an
++agent, another admin, or a nonexistent id all get a `422`. Everything else works exactly
++like the customer's own `POST /api/orders`: same validation, same `price_order()`, same
++rejection of a client-sent price (there isn't one to send here in the first place, since
++`customer_id` is the only extra field). `created_by` is set to the admin's own id, so
++`GET /api/admin/orders` and `Order.to_dict()` always show who actually placed each order
++versus who it's for.
++
++```bash
++curl "localhost:5000/api/admin/orders?status=created&zone_id=3" -H "Authorization: Bearer <admin token>"
++```
++
++All three filters are optional and combinable. `status` must be one of the six values in
++`OrderStatusEnum`; `zone_id` matches an order whose *pickup or drop* zone is that id;
++`agent_id` matches `assigned_agent_id`. Since every order is `status=created` with no
++agent until phases 4/5 exist, `status`/`agent_id` filtering has nothing to differentiate
++yet -- the filters are still real and tested, there's just one value on offer for now.
++
+ ## Quick manual check
+ 
+ ```bash
+@@ -78,7 +153,8 @@ curl localhost:5000/api/auth/me -H "Authorization: Bearer <token>"
+ 
+ ## What's here vs. what's next
+ 
+-This is Phase 1 only: schema, migrations, auth, role guards. Zone/rate-card/COD-config
+-CRUD logic, the pricing engine, auto-assignment, status transitions, notifications, and
+-the frontend are all later phases — the tables for everything already exist, but the
+-business logic on top of them doesn't yet. See `phase1_implementation_plan.md` §12.
++Phases 1-3 are done: schema, migrations, auth, role guards; zone/rate-card/COD-config
++admin CRUD; and order creation (rate engine, quote, confirm). Auto-assignment, status
++transitions + immutable history, failed-delivery/reschedule, notifications, and the
++frontend are all later phases -- the tables for everything already exist, but the
++business logic on top of them doesn't yet.
+diff --git a/backend/app/__init__.py b/backend/app/__init__.py
+index 6dfb1d3..e59f206 100644
+--- a/backend/app/__init__.py
++++ b/backend/app/__init__.py
+@@ -18,10 +18,12 @@ def create_app(env_name="development"):
+ 
+     from app.auth.routes import auth_bp
+     from app.admin.routes import admin_bp
+-    from app.admin import zones, rate_cards, cod_config  # noqa: F401 -- registers routes on admin_bp
++    from app.admin import zones, rate_cards, cod_config, orders as admin_orders  # noqa: F401 -- registers routes on admin_bp
++    from app.orders.routes import orders_bp
+ 
+     app.register_blueprint(auth_bp, url_prefix="/api/auth")
+     app.register_blueprint(admin_bp, url_prefix="/api/admin")
++    app.register_blueprint(orders_bp, url_prefix="/api/orders")
+ 
+     from app.errors import register_error_handlers
+     register_error_handlers(app)
+diff --git a/backend/app/admin/orders.py b/backend/app/admin/orders.py
+new file mode 100644
+index 0000000..118db25
+--- /dev/null
++++ b/backend/app/admin/orders.py
+@@ -0,0 +1,112 @@
++from flask import request, jsonify
++from flask_jwt_extended import get_jwt_identity
++
++from app.extensions import db
++from app.auth.decorators import role_required
++from app.models import User, Order
++from app.models.enums import RoleEnum, OrderStatusEnum
++from app.admin.routes import admin_bp
++from app.orders.validation import validate_order_payload
++from app.orders.pricing import price_order
++
++
++@admin_bp.get("/orders")
++@role_required("admin")
++def list_all_orders():
++    """All orders across all customers, optionally filtered by status, zone
++    (matches either pickup_zone_id or drop_zone_id), and agent -- all three
++    are optional query params and combinable.
++
++    Every order is status=created and assigned_agent_id=NULL until phases 4/5
++    land, so status/agent filtering has nothing to differentiate yet -- the
++    columns and the filter logic are already both correct, there's just only
++    one value on offer today. zone_id filtering is useful right now since
++    zones exist as of phase 1/2.
++    """
++    query = Order.query
++
++    status_str = request.args.get("status")
++    if status_str:
++        try:
++            query = query.filter(Order.status == OrderStatusEnum(status_str))
++        except ValueError:
++            return jsonify({"error": f"invalid status '{status_str}'"}), 422
++
++    zone_id = request.args.get("zone_id")
++    if zone_id is not None:
++        try:
++            zone_id = int(zone_id)
++        except ValueError:
++            return jsonify({"error": "zone_id must be an integer"}), 422
++        query = query.filter(
++            db.or_(Order.pickup_zone_id == zone_id, Order.drop_zone_id == zone_id)
++        )
++
++    agent_id = request.args.get("agent_id")
++    if agent_id is not None:
++        try:
++            agent_id = int(agent_id)
++        except ValueError:
++            return jsonify({"error": "agent_id must be an integer"}), 422
++        query = query.filter(Order.assigned_agent_id == agent_id)
++
++    orders = query.order_by(Order.created_at.desc()).all()
++    return jsonify([o.to_dict() for o in orders])
++
++
++@admin_bp.post("/orders")
++@role_required("admin")
++def create_order_for_customer():
++    """Admin-on-behalf-of-customer order creation.
++
++    Reuses the exact same validate_order_payload()/price_order() pair as the
++    customer-facing POST /api/orders (app/orders/routes.py:confirm) -- pricing
++    can never drift between the two entry points, since both call the same
++    two functions. The only difference is who customer_id/created_by end up
++    being: here customer_id comes from the request body (and must resolve to
++    an actual customer), created_by is the admin's own id.
++    """
++    data = request.get_json(silent=True) or {}
++
++    customer_id = data.get("customer_id")
++    if customer_id is None:
++        return jsonify({"error": "customer_id is required"}), 422
++    try:
++        customer_id = int(customer_id)
++    except (TypeError, ValueError):
++        return jsonify({"error": "customer_id must be an integer"}), 422
++
++    customer = db.session.get(User, customer_id)
++    if not customer or customer.role != RoleEnum.customer:
++        return jsonify({"error": "customer_id must refer to an existing customer"}), 422
++
++    clean, err = validate_order_payload(data)
++    if err:
++        return jsonify({"error": err}), 422
++
++    breakdown = price_order(clean)  # raises PricingError -> handled globally
++
++    order = Order(
++        customer_id=customer.id,
++        created_by=int(get_jwt_identity()),
++        order_type=clean["order_type"],
++        payment_type=clean["payment_type"],
++        pickup_address=clean["pickup_address"],
++        pickup_area_code=clean["pickup_area_code"],
++        pickup_zone_id=breakdown["pickup_zone_id"],
++        drop_address=clean["drop_address"],
++        drop_area_code=clean["drop_area_code"],
++        drop_zone_id=breakdown["drop_zone_id"],
++        length_cm=clean["length_cm"],
++        breadth_cm=clean["breadth_cm"],
++        height_cm=clean["height_cm"],
++        actual_weight_kg=clean["actual_weight_kg"],
++        volumetric_weight_kg=breakdown["volumetric_weight_kg"],
++        billed_weight_kg=breakdown["billed_weight_kg"],
++        base_charge=breakdown["base_charge"],
++        cod_surcharge=breakdown["cod_surcharge"],
++        total_charge=breakdown["total_charge"],
++    )
++    db.session.add(order)
++    db.session.commit()
++    return jsonify(order.to_dict()), 201
+diff --git a/backend/app/errors.py b/backend/app/errors.py
+index e650182..4e4065b 100644
+--- a/backend/app/errors.py
++++ b/backend/app/errors.py
+@@ -2,7 +2,24 @@ from flask import jsonify
+ from werkzeug.exceptions import HTTPException
+ 
+ 
++class PricingError(Exception):
++    """Raised by app.orders.pricing for business-rule pricing failures --
++    an unserviceable pickup/drop area, or a rate card / COD config that
++    hasn't been set up yet. Handled below, same flat {"error": "..."} shape
++    every other error in this API already uses.
++    """
++
++    def __init__(self, message, status_code=422):
++        super().__init__(message)
++        self.message = message
++        self.status_code = status_code
++
++
+ def register_error_handlers(app):
++    @app.errorhandler(PricingError)
++    def handle_pricing_error(e):
++        return jsonify({"error": e.message}), e.status_code
++
+     @app.errorhandler(HTTPException)
+     def handle_http_exception(e):
+         return jsonify({"error": e.description}), e.code
+diff --git a/backend/app/models/order.py b/backend/app/models/order.py
+index 2d72184..2c22cff 100644
+--- a/backend/app/models/order.py
++++ b/backend/app/models/order.py
+@@ -56,3 +56,34 @@ class Order(db.Model):
+         cascade="all, delete-orphan",
+         order_by="OrderStatusHistory.created_at",
+     )
++
++    def to_dict(self):
++        return {
++            "id": self.id,
++            "customer_id": self.customer_id,
++            "created_by": self.created_by,
++            "order_type": self.order_type.value,
++            "payment_type": self.payment_type.value,
++            "pickup_address": self.pickup_address,
++            "pickup_area_code": self.pickup_area_code,
++            "pickup_zone_id": self.pickup_zone_id,
++            "drop_address": self.drop_address,
++            "drop_area_code": self.drop_area_code,
++            "drop_zone_id": self.drop_zone_id,
++            "length_cm": self.length_cm,
++            "breadth_cm": self.breadth_cm,
++            "height_cm": self.height_cm,
++            "actual_weight_kg": self.actual_weight_kg,
++            "volumetric_weight_kg": self.volumetric_weight_kg,
++            "billed_weight_kg": self.billed_weight_kg,
++            "base_charge": float(self.base_charge),
++            "cod_surcharge": float(self.cod_surcharge),
++            "total_charge": float(self.total_charge),
++            "status": self.status.value,
++            "assigned_agent_id": self.assigned_agent_id,
++            "scheduled_delivery_date": (
++                self.scheduled_delivery_date.isoformat() if self.scheduled_delivery_date else None
++            ),
++            "created_at": self.created_at.isoformat(),
++            "updated_at": self.updated_at.isoformat(),
++        }
+diff --git a/backend/app/orders/__init__.py b/backend/app/orders/__init__.py
+new file mode 100644
+index 0000000..e69de29
+diff --git a/backend/app/orders/pricing.py b/backend/app/orders/pricing.py
+new file mode 100644
+index 0000000..7b2b80d
+--- /dev/null
++++ b/backend/app/orders/pricing.py
+@@ -0,0 +1,109 @@
++from decimal import Decimal
++
++from app.extensions import db
++from app.models import ZoneArea, RateCard, CODSurchargeConfig
++from app.models.enums import ZoneRelationEnum, PaymentTypeEnum, SurchargeTypeEnum
++from app.errors import PricingError
++
++VOLUMETRIC_DIVISOR = 5000
++
++
++def compute_volumetric_weight(length_cm, breadth_cm, height_cm):
++    return (length_cm * breadth_cm * height_cm) / VOLUMETRIC_DIVISOR
++
++
++def compute_billed_weight(actual_weight_kg, volumetric_weight_kg):
++    return max(actual_weight_kg, volumetric_weight_kg)
++
++
++def resolve_zone(area_code, field_label):
++    """Returns (zone_id, None) or (None, error_message) -- same tuple
++    convention as app.admin.validation.parse_non_negative_number."""
++    zone_area = ZoneArea.query.filter_by(area_code=area_code).first()
++    if zone_area is None:
++        return None, f"{field_label} '{area_code}' is not a serviceable area"
++    return zone_area.zone_id, None
++
++
++def get_rate_card(order_type, zone_relation):
++    rate = RateCard.query.filter_by(order_type=order_type, zone_relation=zone_relation).first()
++    if rate is None:
++        return None, (
++            f"no rate card configured for order_type={order_type.value}, "
++            f"zone_relation={zone_relation.value} -- an admin needs to set "
++            f"base_charge/rate_per_kg via PUT /api/admin/rate-cards/<id> "
++            f"(run `flask seed-pricing` first if the row doesn't exist yet)"
++        )
++    return rate, None
++
++
++def get_cod_config(order_type):
++    cfg = db.session.get(CODSurchargeConfig, order_type)
++    if cfg is None:
++        return None, (
++            f"no COD surcharge configured for order_type={order_type.value} "
++            f"-- run `flask seed-pricing` first"
++        )
++    return cfg, None
++
++
++def compute_cod_surcharge(base_charge, cfg):
++    if cfg.surcharge_type == SurchargeTypeEnum.flat:
++        return cfg.value
++    return base_charge * cfg.value / Decimal("100")
++
++
++def price_order(clean):
++    """clean is the dict returned by app.orders.validation.validate_order_payload.
++
++    Used by both /orders/quote and /orders (confirm) -- the one place price
++    actually gets computed, so the two endpoints can't drift apart and a
++    client-sent price is never even looked at, let alone trusted.
++
++    Raises PricingError (app/errors.py) for business-rule failures; handled
++    globally there, same as every other error type in this app.
++    """
++    pickup_zone_id, err = resolve_zone(clean["pickup_area_code"], "pickup_area_code")
++    if err:
++        raise PricingError(err, status_code=422)
++    drop_zone_id, err = resolve_zone(clean["drop_area_code"], "drop_area_code")
++    if err:
++        raise PricingError(err, status_code=422)
++
++    volumetric_weight = compute_volumetric_weight(
++        clean["length_cm"], clean["breadth_cm"], clean["height_cm"]
++    )
++    billed_weight = compute_billed_weight(clean["actual_weight_kg"], volumetric_weight)
++
++    zone_relation = ZoneRelationEnum.intra if pickup_zone_id == drop_zone_id else ZoneRelationEnum.inter
++    rate, err = get_rate_card(clean["order_type"], zone_relation)
++    if err:
++        raise PricingError(err, status_code=500)
++
++    # base_charge/rate_per_kg are Numeric(10,2) -> Decimal. billed_weight is a
++    # plain float from JSON input, so it's routed through str() before being
++    # promoted to Decimal -- Decimal(float) directly would drag in float
++    # binary-representation noise (e.g. Decimal(2.675) != Decimal("2.675")).
++    base_charge = rate.base_charge + Decimal(str(billed_weight)) * rate.rate_per_kg
++
++    cod_surcharge = Decimal("0")
++    if clean["payment_type"] == PaymentTypeEnum.cod:
++        cfg, err = get_cod_config(clean["order_type"])
++        if err:
++            raise PricingError(err, status_code=500)
++        cod_surcharge = compute_cod_surcharge(base_charge, cfg)
++
++    base_charge = base_charge.quantize(Decimal("0.01"))
++    cod_surcharge = cod_surcharge.quantize(Decimal("0.01"))
++    total_charge = (base_charge + cod_surcharge).quantize(Decimal("0.01"))
++
++    return {
++        "pickup_zone_id": pickup_zone_id,
++        "drop_zone_id": drop_zone_id,
++        "zone_relation": zone_relation.value,
++        "volumetric_weight_kg": round(volumetric_weight, 2),
++        "billed_weight_kg": round(billed_weight, 2),
++        "base_charge": base_charge,
++        "cod_surcharge": cod_surcharge,
++        "total_charge": total_charge,
++    }
+diff --git a/backend/app/orders/routes.py b/backend/app/orders/routes.py
+new file mode 100644
+index 0000000..be5119e
+--- /dev/null
++++ b/backend/app/orders/routes.py
+@@ -0,0 +1,119 @@
++from flask import Blueprint, request, jsonify
++from flask_jwt_extended import get_jwt_identity
++
++from app.extensions import db
++from app.auth.decorators import role_required
++from app.models import Order
++from app.orders.validation import validate_order_payload
++from app.orders.pricing import price_order
++
++orders_bp = Blueprint("orders", __name__)
++
++
++def _serialize_quote(clean, breakdown):
++    return {
++        "order_type": clean["order_type"].value,
++        "payment_type": clean["payment_type"].value,
++        "pickup_address": clean["pickup_address"],
++        "pickup_area_code": clean["pickup_area_code"],
++        "drop_address": clean["drop_address"],
++        "drop_area_code": clean["drop_area_code"],
++        "length_cm": clean["length_cm"],
++        "breadth_cm": clean["breadth_cm"],
++        "height_cm": clean["height_cm"],
++        "actual_weight_kg": clean["actual_weight_kg"],
++        "pickup_zone_id": breakdown["pickup_zone_id"],
++        "drop_zone_id": breakdown["drop_zone_id"],
++        "zone_relation": breakdown["zone_relation"],
++        "volumetric_weight_kg": breakdown["volumetric_weight_kg"],
++        "billed_weight_kg": breakdown["billed_weight_kg"],
++        "base_charge": float(breakdown["base_charge"]),
++        "cod_surcharge": float(breakdown["cod_surcharge"]),
++        "total_charge": float(breakdown["total_charge"]),
++    }
++
++
++@orders_bp.post("/quote")
++@role_required("customer", "admin")
++def quote():
++    # Opened to admin too (not just customer, per the original API table) --
++    # the admin create-order-for-customer form (phase 8) needs live pricing
++    # as well, and quote has no side effects either way.
++    data = request.get_json(silent=True) or {}
++    clean, err = validate_order_payload(data)
++    if err:
++        return jsonify({"error": err}), 422
++
++    breakdown = price_order(clean)  # raises PricingError -> handled globally
++    return jsonify(_serialize_quote(clean, breakdown))
++
++
++@orders_bp.post("")
++@role_required("customer")
++def confirm():
++    data = request.get_json(silent=True) or {}
++    clean, err = validate_order_payload(data)
++    if err:
++        return jsonify({"error": err}), 422
++
++    # price_order only ever reads the keys in REQUIRED_FIELDS (see
++    # app/orders/validation.py) -- a client-sent base_charge/cod_surcharge/
++    # total_charge in the request body is simply never looked at, let alone
++    # trusted. The server-computed breakdown below is the only price that
++    # ever reaches the database.
++    breakdown = price_order(clean)
++
++    customer_id = int(get_jwt_identity())
++    order = Order(
++        customer_id=customer_id,
++        created_by=customer_id,
++        order_type=clean["order_type"],
++        payment_type=clean["payment_type"],
++        pickup_address=clean["pickup_address"],
++        pickup_area_code=clean["pickup_area_code"],
++        pickup_zone_id=breakdown["pickup_zone_id"],
++        drop_address=clean["drop_address"],
++        drop_area_code=clean["drop_area_code"],
++        drop_zone_id=breakdown["drop_zone_id"],
++        length_cm=clean["length_cm"],
++        breadth_cm=clean["breadth_cm"],
++        height_cm=clean["height_cm"],
++        actual_weight_kg=clean["actual_weight_kg"],
++        volumetric_weight_kg=breakdown["volumetric_weight_kg"],
++        billed_weight_kg=breakdown["billed_weight_kg"],
++        base_charge=breakdown["base_charge"],
++        cod_surcharge=breakdown["cod_surcharge"],
++        total_charge=breakdown["total_charge"],
++        # status defaults to OrderStatusEnum.created (see app/models/order.py).
++        # assigned_agent_id stays NULL here -- phase 4 owns auto-assignment,
++        # and no order_status_history row gets written here either -- phase 5
++        # owns the history log. Both are 1-2 line additions to this function
++        # later, not a restructure.
++    )
++    db.session.add(order)
++    db.session.commit()
++    return jsonify(order.to_dict()), 201
++
++
++@orders_bp.get("")
++@role_required("customer")
++def list_orders():
++    customer_id = int(get_jwt_identity())
++    orders = (
++        Order.query.filter_by(customer_id=customer_id)
++        .order_by(Order.created_at.desc())
++        .all()
++    )
++    return jsonify([o.to_dict() for o in orders])
++
++
++@orders_bp.get("/<int:order_id>")
++@role_required("customer")
++def get_order(order_id):
++    customer_id = int(get_jwt_identity())
++    # filter by customer_id too, not just id -- otherwise any authenticated
++    # customer could read any order just by guessing sequential IDs.
++    order = Order.query.filter_by(id=order_id, customer_id=customer_id).first()
++    if not order:
++        return jsonify({"error": "order not found"}), 404
++    return jsonify(order.to_dict())
+diff --git a/backend/app/orders/validation.py b/backend/app/orders/validation.py
+new file mode 100644
+index 0000000..03d7407
+--- /dev/null
++++ b/backend/app/orders/validation.py
+@@ -0,0 +1,61 @@
++from app.models.enums import OrderTypeEnum, PaymentTypeEnum
++
++REQUIRED_FIELDS = [
++    "order_type", "payment_type",
++    "pickup_address", "pickup_area_code",
++    "drop_address", "drop_area_code",
++    "length_cm", "breadth_cm", "height_cm", "actual_weight_kg",
++]
++NUMERIC_FIELDS = ["length_cm", "breadth_cm", "height_cm", "actual_weight_kg"]
++TEXT_FIELDS = ["pickup_address", "drop_address", "pickup_area_code", "drop_area_code"]
++
++
++def validate_order_payload(data):
++    """Shared by /orders/quote and /orders (confirm) so the two endpoints can
++    never validate differently -- if this changes, both endpoints change with it.
++
++    Returns (clean_dict, None) on success or (None, error_message) on failure,
++    the same (value, error) tuple convention as
++    app.admin.validation.parse_non_negative_number.
++
++    `clean_dict["order_type"]` / `["payment_type"]` come back as the actual
++    Enum members (OrderTypeEnum / PaymentTypeEnum), not raw strings -- ready
++    to hand straight to a RateCard query or an Order(...) constructor, same
++    as app/admin/routes.py does with RoleEnum(role_str).
++    """
++    if not isinstance(data, dict):
++        return None, "request body must be a JSON object"
++
++    missing = [f for f in REQUIRED_FIELDS if data.get(f) in (None, "")]
++    if missing:
++        verb = "is" if len(missing) == 1 else "are"
++        return None, f"{', '.join(missing)} {verb} required"
++
++    try:
++        order_type = OrderTypeEnum(data["order_type"])
++    except ValueError:
++        return None, "order_type must be 'B2B' or 'B2C'"
++
++    try:
++        payment_type = PaymentTypeEnum(data["payment_type"])
++    except ValueError:
++        return None, "payment_type must be 'prepaid' or 'cod'"
++
++    cleaned = {"order_type": order_type, "payment_type": payment_type}
++
++    for field in NUMERIC_FIELDS:
++        try:
++            value = float(data[field])
++        except (TypeError, ValueError):
++            return None, f"{field} must be a number"
++        if value <= 0:
++            return None, f"{field} must be greater than 0"
++        cleaned[field] = value
++
++    for field in TEXT_FIELDS:
++        value = str(data[field]).strip()
++        if not value:
++            return None, f"{field} is required"
++        cleaned[field] = value
++
++    return cleaned, None
+diff --git a/backend/tests/conftest.py b/backend/tests/conftest.py
+index 175fe2c..865cbd8 100644
+--- a/backend/tests/conftest.py
++++ b/backend/tests/conftest.py
+@@ -35,3 +35,51 @@ def admin_token(app, client):
+ 
+     res = client.post("/api/auth/login", json={"email": "admin@example.com", "password": "password123"})
+     return res.json["access_token"]
++
++
++@pytest.fixture()
++def customer_token(client):
++    client.post(
++        "/api/auth/register",
++        json={"name": "Customer", "email": "customer@example.com", "password": "password123"},
++    )
++    res = client.post("/api/auth/login", json={"email": "customer@example.com", "password": "password123"})
++    return res.json["access_token"]
++
++
++@pytest.fixture()
++def seed_pricing_data(app):
++    """Zones/areas/rate-cards/COD-config with real (non-zero) values, for
++    order pricing tests -- deliberately separate from `flask seed-pricing`,
++    which intentionally seeds zeroed placeholders for real deployments.
++    """
++    from app.extensions import db
++    from app.models import Zone, ZoneArea, RateCard, CODSurchargeConfig
++    from app.models.enums import OrderTypeEnum, ZoneRelationEnum, SurchargeTypeEnum
++
++    with app.app_context():
++        north = Zone(name="North")
++        south = Zone(name="South")
++        db.session.add_all([north, south])
++        db.session.flush()
++
++        db.session.add_all([
++            ZoneArea(zone_id=north.id, area_code="600001"),
++            ZoneArea(zone_id=north.id, area_code="600002"),
++            ZoneArea(zone_id=south.id, area_code="600010"),
++        ])
++        db.session.add_all([
++            RateCard(order_type=OrderTypeEnum.B2C, zone_relation=ZoneRelationEnum.intra,
++                      base_charge=30, rate_per_kg=8),
++            RateCard(order_type=OrderTypeEnum.B2C, zone_relation=ZoneRelationEnum.inter,
++                      base_charge=50, rate_per_kg=10),
++            RateCard(order_type=OrderTypeEnum.B2B, zone_relation=ZoneRelationEnum.intra,
++                      base_charge=40, rate_per_kg=6),
++            RateCard(order_type=OrderTypeEnum.B2B, zone_relation=ZoneRelationEnum.inter,
++                      base_charge=70, rate_per_kg=9),
++        ])
++        db.session.add_all([
++            CODSurchargeConfig(order_type=OrderTypeEnum.B2C, surcharge_type=SurchargeTypeEnum.flat, value=15),
++            CODSurchargeConfig(order_type=OrderTypeEnum.B2B, surcharge_type=SurchargeTypeEnum.percentage, value=2),
++        ])
++        db.session.commit()
+diff --git a/backend/tests/test_admin_orders.py b/backend/tests/test_admin_orders.py
+new file mode 100644
+index 0000000..9fecf74
+--- /dev/null
++++ b/backend/tests/test_admin_orders.py
+@@ -0,0 +1,156 @@
++def auth(token):
++    return {"Authorization": f"Bearer {token}"}
++
++
++VALID_PAYLOAD = {
++    "order_type": "B2C",
++    "payment_type": "cod",
++    "pickup_address": "12 Anna Salai, Chennai",
++    "pickup_area_code": "600001",
++    "drop_address": "45 Gandhi Rd, Chennai",
++    "drop_area_code": "600002",
++    "length_cm": 30,
++    "breadth_cm": 20,
++    "height_cm": 15,
++    "actual_weight_kg": 2,
++}
++
++
++def register_customer(client, email="cust@example.com", name="Cust"):
++    res = client.post(
++        "/api/auth/register",
++        json={"name": name, "email": email, "password": "password123"},
++    )
++    return res.json["id"]
++
++
++# ---- POST /api/admin/orders (create on behalf of a customer) --------------
++
++def test_admin_creates_order_for_customer(client, admin_token, seed_pricing_data):
++    customer_id = register_customer(client)
++    payload = {**VALID_PAYLOAD, "customer_id": customer_id}
++
++    res = client.post("/api/admin/orders", json=payload, headers=auth(admin_token))
++    assert res.status_code == 201
++    assert res.json["customer_id"] == customer_id
++    assert res.json["total_charge"] == 61  # same rate-card math as the customer flow
++    # created_by is the admin, not the customer -- this is the whole point of
++    # the endpoint, and the field that phase 1 added specifically for it.
++    assert res.json["created_by"] != customer_id
++
++
++def test_admin_order_matches_direct_customer_quote(client, admin_token, customer_token, seed_pricing_data):
++    # Same payload, same pricing tables -- an admin-created order and a
++    # customer-confirmed order must land on the identical total, since both
++    # paths call the same price_order().
++    customer_id = register_customer(client, email="cust2@example.com")
++    admin_created = client.post(
++        "/api/admin/orders", json={**VALID_PAYLOAD, "customer_id": customer_id}, headers=auth(admin_token)
++    )
++    self_created = client.post("/api/orders", json=VALID_PAYLOAD, headers=auth(customer_token))
++    assert admin_created.json["total_charge"] == self_created.json["total_charge"] == 61
++
++
++def test_admin_create_order_missing_customer_id_rejected(client, admin_token, seed_pricing_data):
++    res = client.post("/api/admin/orders", json=VALID_PAYLOAD, headers=auth(admin_token))
++    assert res.status_code == 422
++    assert "customer_id" in res.json["error"]
++
++
++def test_admin_create_order_nonexistent_customer_rejected(client, admin_token, seed_pricing_data):
++    payload = {**VALID_PAYLOAD, "customer_id": 999999}
++    res = client.post("/api/admin/orders", json=payload, headers=auth(admin_token))
++    assert res.status_code == 422
++
++
++def test_admin_create_order_rejects_non_customer_id(client, admin_token, seed_pricing_data):
++    # customer_id pointing at the admin's own (non-customer) account should
++    # be rejected, not silently accepted.
++    res = client.get("/api/auth/me", headers=auth(admin_token))
++    admin_id = res.json["id"]
++
++    payload = {**VALID_PAYLOAD, "customer_id": admin_id}
++    res = client.post("/api/admin/orders", json=payload, headers=auth(admin_token))
++    assert res.status_code == 422
++
++
++def test_admin_create_order_requires_admin_role(client, customer_token, seed_pricing_data):
++    payload = {**VALID_PAYLOAD, "customer_id": 1}
++    res = client.post("/api/admin/orders", json=payload, headers=auth(customer_token))
++    assert res.status_code == 403
++
++
++def test_admin_create_order_still_validates_and_prices_normally(client, admin_token, seed_pricing_data):
++    customer_id = register_customer(client, email="cust3@example.com")
++    payload = {**VALID_PAYLOAD, "customer_id": customer_id, "drop_area_code": "999999"}
++    res = client.post("/api/admin/orders", json=payload, headers=auth(admin_token))
++    assert res.status_code == 422  # unmapped area -- same validation as the customer path
++
++
++# ---- GET /api/admin/orders (list / filter) --------------------------------
++
++def test_admin_lists_orders_across_all_customers(client, admin_token, customer_token, seed_pricing_data):
++    client.post("/api/orders", json=VALID_PAYLOAD, headers=auth(customer_token))
++
++    other_id = register_customer(client, email="other@example.com", name="Other")
++    client.post(
++        "/api/admin/orders", json={**VALID_PAYLOAD, "customer_id": other_id}, headers=auth(admin_token)
++    )
++
++    res = client.get("/api/admin/orders", headers=auth(admin_token))
++    assert res.status_code == 200
++    assert len(res.json) == 2  # sees both, unlike GET /api/orders which is per-customer
++
++
++def test_admin_filter_orders_by_status(client, admin_token, customer_token, seed_pricing_data):
++    client.post("/api/orders", json=VALID_PAYLOAD, headers=auth(customer_token))
++
++    res = client.get("/api/admin/orders?status=created", headers=auth(admin_token))
++    assert res.status_code == 200
++    assert len(res.json) == 1
++
++    res = client.get("/api/admin/orders?status=delivered", headers=auth(admin_token))
++    assert res.status_code == 200
++    assert res.json == []  # nothing reaches this status until phase 5 exists
++
++
++def test_admin_filter_orders_invalid_status_rejected(client, admin_token, seed_pricing_data):
++    res = client.get("/api/admin/orders?status=not_a_real_status", headers=auth(admin_token))
++    assert res.status_code == 422
++
++
++def test_admin_filter_orders_by_zone(client, admin_token, customer_token, seed_pricing_data):
++    order = client.post("/api/orders", json=VALID_PAYLOAD, headers=auth(customer_token)).json
++    zone_id = order["pickup_zone_id"]
++
++    res = client.get(f"/api/admin/orders?zone_id={zone_id}", headers=auth(admin_token))
++    assert res.status_code == 200
++    assert len(res.json) == 1
++
++    res = client.get("/api/admin/orders?zone_id=999999", headers=auth(admin_token))
++    assert res.status_code == 200
++    assert res.json == []
++
++
++def test_admin_filter_orders_invalid_zone_id_rejected(client, admin_token, seed_pricing_data):
++    res = client.get("/api/admin/orders?zone_id=notanumber", headers=auth(admin_token))
++    assert res.status_code == 422
++
++
++def test_admin_filter_orders_by_agent(client, admin_token, customer_token, seed_pricing_data):
++    client.post("/api/orders", json=VALID_PAYLOAD, headers=auth(customer_token))
++
++    # No order has an assigned agent until phase 4 exists.
++    res = client.get("/api/admin/orders?agent_id=1", headers=auth(admin_token))
++    assert res.status_code == 200
++    assert res.json == []
++
++
++def test_admin_list_orders_requires_admin_role(client, customer_token, seed_pricing_data):
++    res = client.get("/api/admin/orders", headers=auth(customer_token))
++    assert res.status_code == 403
++
++
++def test_admin_list_orders_requires_auth(client):
++    res = client.get("/api/admin/orders")
++    assert res.status_code == 401
+diff --git a/backend/tests/test_orders.py b/backend/tests/test_orders.py
+new file mode 100644
+index 0000000..76207cf
+--- /dev/null
++++ b/backend/tests/test_orders.py
+@@ -0,0 +1,212 @@
++def auth(token):
++    return {"Authorization": f"Bearer {token}"}
++
++
++VALID_PAYLOAD = {
++    "order_type": "B2C",
++    "payment_type": "cod",
++    "pickup_address": "12 Anna Salai, Chennai",
++    "pickup_area_code": "600001",
++    "drop_address": "45 Gandhi Rd, Chennai",
++    "drop_area_code": "600002",
++    "length_cm": 30,
++    "breadth_cm": 20,
++    "height_cm": 15,
++    "actual_weight_kg": 2,
++}
++
++
++# ---- quote -------------------------------------------------------------
++
++def test_quote_returns_breakdown_and_does_not_persist(app, client, customer_token, seed_pricing_data):
++    res = client.post("/api/orders/quote", json=VALID_PAYLOAD, headers=auth(customer_token))
++    assert res.status_code == 200
++    # 30x20x15/5000 = 1.8 volumetric, actual 2kg wins -> billed 2.
++    # B2C intra: base 30 + 2*8 = 46. COD flat 15. Total 61.
++    assert res.json["zone_relation"] == "intra"
++    assert res.json["billed_weight_kg"] == 2
++    assert res.json["base_charge"] == 46
++    assert res.json["cod_surcharge"] == 15
++    assert res.json["total_charge"] == 61
++
++    with app.app_context():
++        from app.models import Order
++        assert Order.query.count() == 0
++
++
++def test_quote_percentage_cod_inter_zone(client, customer_token, seed_pricing_data):
++    payload = {
++        **VALID_PAYLOAD,
++        "order_type": "B2B",
++        "drop_area_code": "600010",  # South -> inter-zone
++        "length_cm": 40, "breadth_cm": 30, "height_cm": 20, "actual_weight_kg": 5,
++    }
++    res = client.post("/api/orders/quote", json=payload, headers=auth(customer_token))
++    assert res.status_code == 200
++    # volumetric 40*30*20/5000 = 4.8, actual 5kg wins -> billed 5.
++    # B2B inter: base 70 + 5*9 = 115. COD 2% of 115 = 2.3. Total 117.3.
++    assert res.json["zone_relation"] == "inter"
++    assert res.json["base_charge"] == 115
++    assert res.json["cod_surcharge"] == 2.3
++    assert res.json["total_charge"] == 117.3
++
++
++def test_quote_prepaid_skips_cod_surcharge(client, customer_token, seed_pricing_data):
++    payload = {**VALID_PAYLOAD, "payment_type": "prepaid"}
++    res = client.post("/api/orders/quote", json=payload, headers=auth(customer_token))
++    assert res.status_code == 200
++    assert res.json["cod_surcharge"] == 0
++    assert res.json["total_charge"] == res.json["base_charge"]
++
++
++def test_quote_allows_admin_too(client, admin_token, seed_pricing_data):
++    res = client.post("/api/orders/quote", json=VALID_PAYLOAD, headers=auth(admin_token))
++    assert res.status_code == 200
++
++
++def test_quote_requires_auth(client, seed_pricing_data):
++    res = client.post("/api/orders/quote", json=VALID_PAYLOAD)
++    assert res.status_code == 401
++
++
++def test_quote_missing_field_rejected(client, customer_token, seed_pricing_data):
++    payload = {k: v for k, v in VALID_PAYLOAD.items() if k != "actual_weight_kg"}
++    res = client.post("/api/orders/quote", json=payload, headers=auth(customer_token))
++    assert res.status_code == 422
++    assert "actual_weight_kg" in res.json["error"]
++
++
++def test_quote_invalid_order_type_rejected(client, customer_token, seed_pricing_data):
++    payload = {**VALID_PAYLOAD, "order_type": "XYZ"}
++    res = client.post("/api/orders/quote", json=payload, headers=auth(customer_token))
++    assert res.status_code == 422
++
++
++def test_quote_non_positive_weight_rejected(client, customer_token, seed_pricing_data):
++    payload = {**VALID_PAYLOAD, "actual_weight_kg": 0}
++    res = client.post("/api/orders/quote", json=payload, headers=auth(customer_token))
++    assert res.status_code == 422
++
++
++def test_quote_unmapped_pickup_area_rejected(client, customer_token, seed_pricing_data):
++    payload = {**VALID_PAYLOAD, "pickup_area_code": "999999"}
++    res = client.post("/api/orders/quote", json=payload, headers=auth(customer_token))
++    assert res.status_code == 422
++    assert "pickup_area_code" in res.json["error"]
++
++
++def test_quote_unmapped_drop_area_rejected(client, customer_token, seed_pricing_data):
++    payload = {**VALID_PAYLOAD, "drop_area_code": "999999"}
++    res = client.post("/api/orders/quote", json=payload, headers=auth(customer_token))
++    assert res.status_code == 422
++    assert "drop_area_code" in res.json["error"]
++
++
++def test_quote_missing_rate_card_returns_500(app, client, customer_token):
++    # Zones/areas exist, but no rate card has been configured for this
++    # combination yet (seed_pricing_data deliberately not used here).
++    from app.extensions import db
++    from app.models import Zone, ZoneArea
++
++    with app.app_context():
++        zone = Zone(name="North")
++        db.session.add(zone)
++        db.session.flush()
++        db.session.add_all([
++            ZoneArea(zone_id=zone.id, area_code="600001"),
++            ZoneArea(zone_id=zone.id, area_code="600002"),
++        ])
++        db.session.commit()
++
++    res = client.post("/api/orders/quote", json=VALID_PAYLOAD, headers=auth(customer_token))
++    assert res.status_code == 500
++    assert "rate card" in res.json["error"]
++
++
++# ---- confirm -------------------------------------------------------------
++
++def test_confirm_persists_order_matching_quote(app, client, customer_token, seed_pricing_data):
++    quote_res = client.post("/api/orders/quote", json=VALID_PAYLOAD, headers=auth(customer_token))
++    confirm_res = client.post("/api/orders", json=VALID_PAYLOAD, headers=auth(customer_token))
++
++    assert confirm_res.status_code == 201
++    body = confirm_res.json
++    assert body["status"] == "created"
++    assert body["assigned_agent_id"] is None
++    assert body["total_charge"] == quote_res.json["total_charge"] == 61
++    assert body["pickup_zone_id"] == body["drop_zone_id"]  # intra, per the payload
++
++    with app.app_context():
++        from app.models import Order
++        assert Order.query.count() == 1
++
++
++def test_confirm_ignores_client_sent_price(client, customer_token, seed_pricing_data):
++    payload = {**VALID_PAYLOAD, "total_charge": 1, "base_charge": 1, "cod_surcharge": 0}
++    res = client.post("/api/orders", json=payload, headers=auth(customer_token))
++    assert res.status_code == 201
++    assert res.json["total_charge"] == 61  # server-computed, not the spoofed 1
++
++
++def test_confirm_requires_customer_role(client, admin_token, seed_pricing_data):
++    res = client.post("/api/orders", json=VALID_PAYLOAD, headers=auth(admin_token))
++    assert res.status_code == 403
++
++
++def test_confirm_unmapped_area_rejected_and_nothing_persisted(app, client, customer_token, seed_pricing_data):
++    payload = {**VALID_PAYLOAD, "drop_area_code": "999999"}
++    res = client.post("/api/orders", json=payload, headers=auth(customer_token))
++    assert res.status_code == 422
++
++    with app.app_context():
++        from app.models import Order
++        assert Order.query.count() == 0
++
++
++# ---- list / detail ---------------------------------------------------------
++
++def test_list_orders_returns_only_own_orders(client, customer_token, seed_pricing_data):
++    client.post("/api/orders", json=VALID_PAYLOAD, headers=auth(customer_token))
++
++    client.post(
++        "/api/auth/register",
++        json={"name": "Other", "email": "other@example.com", "password": "password123"},
++    )
++    other_token = client.post(
++        "/api/auth/login", json={"email": "other@example.com", "password": "password123"}
++    ).json["access_token"]
++
++    res = client.get("/api/orders", headers=auth(other_token))
++    assert res.status_code == 200
++    assert res.json == []
++
++    res = client.get("/api/orders", headers=auth(customer_token))
++    assert res.status_code == 200
++    assert len(res.json) == 1
++
++
++def test_get_order_detail(client, customer_token, seed_pricing_data):
++    order_id = client.post("/api/orders", json=VALID_PAYLOAD, headers=auth(customer_token)).json["id"]
++    res = client.get(f"/api/orders/{order_id}", headers=auth(customer_token))
++    assert res.status_code == 200
++    assert res.json["id"] == order_id
++
++
++def test_get_order_detail_not_found_for_other_customer(client, customer_token, seed_pricing_data):
++    order_id = client.post("/api/orders", json=VALID_PAYLOAD, headers=auth(customer_token)).json["id"]
++
++    client.post(
++        "/api/auth/register",
++        json={"name": "Other", "email": "other2@example.com", "password": "password123"},
++    )
++    other_token = client.post(
++        "/api/auth/login", json={"email": "other2@example.com", "password": "password123"}
++    ).json["access_token"]
++
++    res = client.get(f"/api/orders/{order_id}", headers=auth(other_token))
++    assert res.status_code == 404
++
++
++def test_orders_require_auth(client):
++    assert client.get("/api/orders").status_code == 401
++    assert client.post("/api/orders", json=VALID_PAYLOAD).status_code == 401
+-- 
+2.43.0
+
