@@ -111,7 +111,7 @@ def test_admin_filter_orders_by_status(client, admin_token, customer_token, seed
 
     res = client.get("/api/admin/orders?status=delivered", headers=auth(admin_token))
     assert res.status_code == 200
-    assert res.json == []  # nothing reaches this status until phase 5 exists
+    assert res.json == []  # no order in this test has reached that status
 
 
 def test_admin_filter_orders_invalid_status_rejected(client, admin_token, seed_pricing_data):

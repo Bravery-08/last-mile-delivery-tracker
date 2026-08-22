@@ -1,10 +1,11 @@
-# Delivery Management System — Phase 4
+# Delivery Management System — Phase 5
 
 Schema, migrations, JWT auth, and role guards (phase 1); admin CRUD for zones,
 zone-areas, rate cards, and COD config (phase 2); the order-creation flow --
-the rate engine, `/orders/quote`, and `/orders` confirm (phase 3); and now
-agent accounts, zone + round-robin auto-assignment, and manual assignment
-(phase 4).
+the rate engine, `/orders/quote`, and `/orders` confirm (phase 3); agent
+accounts, zone + round-robin auto-assignment, and manual assignment (phase 4);
+and now the order status lifecycle -- the immutable history log, agent-driven
+status updates, and admin override (phase 5).
 
 ## Setup
 
@@ -86,7 +87,7 @@ You also need at least one zone with mapped area codes
 | POST | `/api/orders/quote` | customer, admin | No -- price preview only |
 | POST | `/api/orders` | customer | Yes -- server recomputes the price, never trusts a client-sent one |
 | GET | `/api/orders` | customer | -- lists the caller's own orders |
-| GET | `/api/orders/<id>` | customer | -- caller's own order only, 404 otherwise |
+| GET | `/api/orders/<id>` | customer, agent, admin | -- own order (customer) / assigned order (agent) / any order (admin), 404 otherwise. Includes `status_history` as of phase 5 |
 | POST | `/api/admin/orders` | admin | Yes -- creates an order for a given `customer_id`, same pricing engine |
 | GET | `/api/admin/orders` | admin | -- all orders, optionally filtered by `?status=`, `?zone_id=`, `?agent_id=` |
 
@@ -105,7 +106,8 @@ curl -X POST localhost:5000/api/orders/quote -H "Authorization: Bearer <token>" 
 
 `assigned_agent_id` is set on confirm whenever an available agent exists in the pickup
 zone (phase 4 auto-assignment, see below) -- otherwise it's `null` and an admin can
-retry it later. No `order_status_history` row gets written at creation -- that's phase 5.
+retry it later. As of phase 5, confirming an order also writes the first
+`order_status_history` row (`status: "created"`) -- see "Order status lifecycle" below.
 
 ### Admin-on-behalf-of-customer
 
@@ -135,9 +137,9 @@ curl "localhost:5000/api/admin/orders?status=created&zone_id=3" -H "Authorizatio
 
 All three filters are optional and combinable. `status` must be one of the six values in
 `OrderStatusEnum`; `zone_id` matches an order whose *pickup or drop* zone is that id;
-`agent_id` matches `assigned_agent_id`. `agent_id` now has real orders to differentiate
-as of phase 4; `status` still only ever shows `created` until phase 5 adds the rest of
-the lifecycle.
+`agent_id` matches `assigned_agent_id`. `agent_id` has real orders to differentiate as
+of phase 4; `status` can now be any of the six lifecycle values as of phase 5, not just
+`created`.
 
 ## Agent assignment (phase 4)
 
@@ -212,14 +214,63 @@ refers to a real agent, and returns non-blocking `warnings` for the unusual case
 instead (`{"order": {...}, "warnings": ["agent is currently marked unavailable"]}`).
 
 Neither auto- nor manual assignment writes an `order_status_history` row -- assignment
-isn't a tracked status, the enum is delivery-only (phase 5's territory), and that holds
-whether the agent was picked automatically or by an admin override.
+isn't a tracked status, the enum is delivery-only (see "Order status lifecycle" below),
+and that holds whether the agent was picked automatically or by an admin override.
 
 On Postgres, `auto_assign()`'s candidate query takes `FOR UPDATE SKIP LOCKED` so two
 orders confirmed in the same zone at nearly the same instant can't both land on the same
 agent; it's gated to only run on the Postgres dialect (`db.engine.dialect.name ==
 "postgresql"`) since SQLite -- what the test suite runs on -- doesn't need it and
 shouldn't be relied on to support it.
+
+## Order status lifecycle (phase 5)
+
+```
+created -> picked_up -> in_transit -> out_for_delivery -> delivered   (terminal)
+                                            |
+                                          failed   (terminal for this attempt --
+                                                     re-entry to picked_up is
+                                                     phase 6's reschedule flow)
+```
+
+| Method | Path | Role | Purpose |
+|---|---|---|---|
+| PATCH | `/api/agent/orders/<id>/status` | agent, must be assigned | Advance one legal step |
+| PATCH | `/api/admin/orders/<id>/override-status` | admin | Force any status, bypassing the state machine |
+
+```bash
+# agent moves their own assigned order forward one step at a time
+curl -X PATCH localhost:5000/api/agent/orders/<id>/status -H "Authorization: Bearer <agent token>" \
+  -H "Content-Type: application/json" -d '{"status": "picked_up"}'
+
+# admin forces a status directly -- note is required, explaining why
+curl -X PATCH localhost:5000/api/admin/orders/<id>/override-status -H "Authorization: Bearer <admin token>" \
+  -H "Content-Type: application/json" -d '{"status": "delivered", "note": "phone-confirmed by customer"}'
+```
+
+Both routes funnel through one write path, `log_status_change()` in `app/orders/status.py`
+-- it updates the denormalized `orders.status` and inserts the immutable
+`order_status_history` row together, then queues the notification (a no-op placeholder
+today; phase 7 wires it to actually send email/SMS). That same function also fires once
+more, silently, at order confirmation (`POST /api/orders` and `POST /api/admin/orders`)
+to write the very first history row (`status: "created"`), so every order's timeline has
+a real starting point instead of picking up mid-story at `picked_up`.
+
+The agent endpoint enforces the diagram above via `assert_valid_transition()` --
+`ALLOWED_TRANSITIONS` in `app/orders/status.py` -- and separately checks that the caller
+is the order's `assigned_agent_id` (403 if not, 409 if the move itself is illegal). Admin
+override skips both checks on purpose: no ownership requirement, no legality check, any
+status to any status. It does require `note` (the agent endpoint's `note` stays optional,
+matching the original brief), and the entry gets written with `changed_by_role='admin'`
+and the note prefixed `[ADMIN OVERRIDE]`, so the audit trail reads as an intentional
+forced jump rather than a normal step -- there's no separate `is_override` column, this
+prefix is the whole mechanism.
+
+`GET /api/orders/<id>` now returns `status_history` (chronological, oldest first) as an
+extra key alongside the existing flat order fields, and is visible to three parties
+instead of one: the order's own customer, its currently assigned agent, and any admin.
+Everyone else still gets a 404, not a 403 -- same information-hiding rule the route
+already used pre-phase-5 for other customers.
 
 ## Quick manual check
 
@@ -238,9 +289,10 @@ curl localhost:5000/api/auth/me -H "Authorization: Bearer <token>"
 
 ## What's here vs. what's next
 
-Phases 1-4 are done: schema, migrations, auth, role guards; zone/rate-card/COD-config
-admin CRUD; order creation (rate engine, quote, confirm); and agent accounts, zone +
-round-robin auto-assignment, and manual assignment. Status transitions + immutable
-history, failed-delivery/reschedule, notifications, and the frontend are all later
-phases -- the tables for everything already exist, but the business logic on top of
-them doesn't yet.
+Phases 1-5 are done: schema, migrations, auth, role guards; zone/rate-card/COD-config
+admin CRUD; order creation (rate engine, quote, confirm); agent accounts, zone +
+round-robin auto-assignment, and manual assignment; and the status lifecycle -- immutable
+history log, agent-driven status updates, and admin override. Failed-delivery/reschedule,
+real notifications (Celery, email + SMS, and actually writing to the `notifications`
+table), and the frontend are all later phases -- the tables and, for notifications, even
+the call site already exist, but the business logic behind them doesn't yet.

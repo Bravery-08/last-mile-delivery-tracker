@@ -9,6 +9,7 @@ from app.admin.routes import admin_bp
 from app.orders.validation import validate_order_payload
 from app.orders.pricing import price_order
 from app.orders.assignment import auto_assign
+from app.orders.status import log_status_change
 from app.time_utils import utcnow
 
 
@@ -21,9 +22,8 @@ def list_all_orders():
 
     assigned_agent_id can be non-null as of phase 4 (auto- or manually
     assigned), so agent_id filtering now has something to differentiate.
-    status is still always 'created' until phase 5 adds the rest of the
-    lifecycle -- that filter is real and tested, there's just one value on
-    offer for it today.
+    status can now be any OrderStatusEnum value as of phase 5's status
+    lifecycle, not just 'created'.
     """
     query = Order.query
 
@@ -88,9 +88,10 @@ def create_order_for_customer():
 
     breakdown = price_order(clean)  # raises PricingError -> handled globally
 
+    admin_id = int(get_jwt_identity())
     order = Order(
         customer_id=customer.id,
-        created_by=int(get_jwt_identity()),
+        created_by=admin_id,
         order_type=clean["order_type"],
         payment_type=clean["payment_type"],
         pickup_address=clean["pickup_address"],
@@ -111,6 +112,13 @@ def create_order_for_customer():
     )
     db.session.add(order)
     db.session.commit()
+
+    # phase 5: the timeline's first entry, actor is the admin -- they're who
+    # actually performed the action here, same distinction created_by/
+    # customer_id already draws for this endpoint (see its docstring above).
+    admin = db.session.get(User, admin_id)
+    log_status_change(order, OrderStatusEnum.created, admin)
+
     auto_assign(order)  # phase 4 -- same zone + round-robin as the customer flow
     return jsonify(order.to_dict()), 201
 
@@ -183,3 +191,38 @@ def trigger_auto_assign(order_id):
     if not agent:
         return jsonify({"assigned": False, "message": "no available agent in pickup zone"})
     return jsonify({"assigned": True, "agent_id": agent.user_id, "order": order.to_dict()})
+
+
+@admin_bp.patch("/orders/<int:order_id>/override-status")
+@role_required("admin")
+def override_order_status(order_id):
+    """Forces order.status to any value, bypassing the state machine in
+    app/orders/status.py entirely (no ownership check, no legal-transition
+    check) -- for the cases it can't anticipate. `note` is required here
+    even though it's optional on the agent endpoint, since this is the one
+    write-path with no built-in explanation for why the status jumped.
+
+    Routed through the exact same log_status_change() as every other
+    transition and tagged changed_by_role='admin', so the audit trail shows
+    it wasn't a normal step even without a dedicated is_override column --
+    see log_status_change()'s docstring for why that column doesn't exist.
+    """
+    order = db.session.get(Order, order_id)
+    if not order:
+        return jsonify({"error": "order not found"}), 404
+
+    data = request.get_json(silent=True) or {}
+    try:
+        new_status = OrderStatusEnum(data.get("status"))
+    except ValueError:
+        valid = ", ".join(s.value for s in OrderStatusEnum)
+        return jsonify({"error": f"status must be one of: {valid}"}), 422
+
+    note = (data.get("note") or "").strip()
+    if not note:
+        return jsonify({"error": "note is required -- explain why you're overriding"}), 422
+
+    admin = db.session.get(User, int(get_jwt_identity()))
+    entry = log_status_change(order, new_status, admin, f"[ADMIN OVERRIDE] {note}")
+
+    return jsonify({"order": order.to_dict(), "history_entry_id": entry.id})

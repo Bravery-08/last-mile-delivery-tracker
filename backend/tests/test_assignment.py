@@ -247,6 +247,14 @@ def test_assignment_never_writes_status_history(app, client, admin_token, custom
     agent2 = create_agent(client, admin_token, "agent2@example.com", zone_id=north_id)
 
     order = client.post("/api/orders", json=VALID_PAYLOAD, headers=auth(customer_token)).json  # auto-assign fires
+    # As of phase 5, order confirmation itself writes one 'created' history row --
+    # that's this test's baseline, not something assignment added. Assignment
+    # (auto- or manual-) must not add anything beyond it.
+    with app.app_context():
+        from app.models import OrderStatusHistory
+        count_after_create_and_auto_assign = OrderStatusHistory.query.count()
+        assert count_after_create_and_auto_assign == 1
+
     other = agent2 if order["assigned_agent_id"] == agent1 else agent1
     client.patch(
         f"/api/admin/orders/{order['id']}/assign", json={"agent_id": other}, headers=auth(admin_token)
@@ -254,4 +262,4 @@ def test_assignment_never_writes_status_history(app, client, admin_token, custom
 
     with app.app_context():
         from app.models import OrderStatusHistory
-        assert OrderStatusHistory.query.count() == 0
+        assert OrderStatusHistory.query.count() == count_after_create_and_auto_assign
