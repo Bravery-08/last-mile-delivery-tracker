@@ -3,11 +3,13 @@ from flask_jwt_extended import get_jwt_identity
 
 from app.extensions import db
 from app.auth.decorators import role_required
-from app.models import User, Order
+from app.models import User, Order, AgentProfile
 from app.models.enums import RoleEnum, OrderStatusEnum
 from app.admin.routes import admin_bp
 from app.orders.validation import validate_order_payload
 from app.orders.pricing import price_order
+from app.orders.assignment import auto_assign
+from app.time_utils import utcnow
 
 
 @admin_bp.get("/orders")
@@ -17,11 +19,11 @@ def list_all_orders():
     (matches either pickup_zone_id or drop_zone_id), and agent -- all three
     are optional query params and combinable.
 
-    Every order is status=created and assigned_agent_id=NULL until phases 4/5
-    land, so status/agent filtering has nothing to differentiate yet -- the
-    columns and the filter logic are already both correct, there's just only
-    one value on offer today. zone_id filtering is useful right now since
-    zones exist as of phase 1/2.
+    assigned_agent_id can be non-null as of phase 4 (auto- or manually
+    assigned), so agent_id filtering now has something to differentiate.
+    status is still always 'created' until phase 5 adds the rest of the
+    lifecycle -- that filter is real and tested, there's just one value on
+    offer for it today.
     """
     query = Order.query
 
@@ -109,4 +111,75 @@ def create_order_for_customer():
     )
     db.session.add(order)
     db.session.commit()
+    auto_assign(order)  # phase 4 -- same zone + round-robin as the customer flow
     return jsonify(order.to_dict()), 201
+
+
+@admin_bp.patch("/orders/<int:order_id>/assign")
+@role_required("admin")
+def manual_assign_order(order_id):
+    """Manual override -- picks a specific agent regardless of what
+    auto_assign() would have chosen. Deliberately does not hard-block on the
+    agent being unavailable or in a different zone from the pickup: that
+    would defeat the point of an override endpoint that exists specifically
+    for the cases auto-assign can't handle. It validates only that the
+    target is a real agent, and returns non-blocking `warnings` for the
+    unusual cases instead.
+
+    Also bumps the agent's last_assigned_at, same as auto_assign(), so a
+    manually-assigned agent doesn't look artificially overdue and get
+    immediately re-picked by the next auto-assign in their zone. Like
+    auto_assign(), this never writes an order_status_history row -- see
+    app/orders/assignment.py.
+    """
+    order = db.session.get(Order, order_id)
+    if not order:
+        return jsonify({"error": "order not found"}), 404
+    if order.status == OrderStatusEnum.delivered:
+        return jsonify({"error": "order already delivered"}), 409
+
+    data = request.get_json(silent=True) or {}
+    agent_id = data.get("agent_id")
+    if agent_id is None:
+        return jsonify({"error": "agent_id is required"}), 422
+    try:
+        agent_id = int(agent_id)
+    except (TypeError, ValueError):
+        return jsonify({"error": "agent_id must be an integer"}), 422
+
+    profile = db.session.get(AgentProfile, agent_id)
+    if not profile:
+        return jsonify({"error": "agent_id does not refer to an existing agent"}), 422
+
+    warnings = []
+    if not profile.is_available:
+        warnings.append("agent is currently marked unavailable")
+    if profile.zone_id != order.pickup_zone_id:
+        warnings.append("agent's zone differs from the order's pickup zone")
+
+    order.assigned_agent_id = profile.user_id
+    profile.last_assigned_at = utcnow()
+    db.session.commit()
+
+    return jsonify({"order": order.to_dict(), "warnings": warnings})
+
+
+@admin_bp.post("/orders/<int:order_id>/auto-assign")
+@role_required("admin")
+def trigger_auto_assign(order_id):
+    """Explicit retry/re-run of auto_assign() -- for orders that got no agent
+    at confirm time (every candidate was busy) and need a later retry, or for
+    an admin who just wants the round-robin to re-run. "No candidates
+    available" is a 200 with assigned: false, not an error -- a zone
+    temporarily having nobody free is a normal operating condition.
+    """
+    order = db.session.get(Order, order_id)
+    if not order:
+        return jsonify({"error": "order not found"}), 404
+    if order.status == OrderStatusEnum.delivered:
+        return jsonify({"error": "order already delivered"}), 409
+
+    agent = auto_assign(order)
+    if not agent:
+        return jsonify({"assigned": False, "message": "no available agent in pickup zone"})
+    return jsonify({"assigned": True, "agent_id": agent.user_id, "order": order.to_dict()})

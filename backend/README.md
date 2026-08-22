@@ -1,8 +1,10 @@
-# Delivery Management System — Phase 3
+# Delivery Management System — Phase 4
 
 Schema, migrations, JWT auth, and role guards (phase 1); admin CRUD for zones,
-zone-areas, rate cards, and COD config (phase 2); and now the order-creation flow --
-the rate engine, `/orders/quote`, and `/orders` confirm (phase 3).
+zone-areas, rate cards, and COD config (phase 2); the order-creation flow --
+the rate engine, `/orders/quote`, and `/orders` confirm (phase 3); and now
+agent accounts, zone + round-robin auto-assignment, and manual assignment
+(phase 4).
 
 ## Setup
 
@@ -101,8 +103,9 @@ curl -X POST localhost:5000/api/orders/quote -H "Authorization: Bearer <token>" 
 # Same body to /api/orders (no trailing "/quote") persists it once you're happy with the price.
 ```
 
-`assigned_agent_id` is always `null` on a freshly confirmed order -- auto-assignment is
-phase 4. No `order_status_history` row gets written at creation either -- that's phase 5.
+`assigned_agent_id` is set on confirm whenever an available agent exists in the pickup
+zone (phase 4 auto-assignment, see below) -- otherwise it's `null` and an admin can
+retry it later. No `order_status_history` row gets written at creation -- that's phase 5.
 
 ### Admin-on-behalf-of-customer
 
@@ -132,9 +135,91 @@ curl "localhost:5000/api/admin/orders?status=created&zone_id=3" -H "Authorizatio
 
 All three filters are optional and combinable. `status` must be one of the six values in
 `OrderStatusEnum`; `zone_id` matches an order whose *pickup or drop* zone is that id;
-`agent_id` matches `assigned_agent_id`. Since every order is `status=created` with no
-agent until phases 4/5 exist, `status`/`agent_id` filtering has nothing to differentiate
-yet -- the filters are still real and tested, there's just one value on offer for now.
+`agent_id` matches `assigned_agent_id`. `agent_id` now has real orders to differentiate
+as of phase 4; `status` still only ever shows `created` until phase 5 adds the rest of
+the lifecycle.
+
+## Agent assignment (phase 4)
+
+### Creating and configuring agents
+
+Agent accounts are created the same way any staff account is (phase 1's `POST
+/api/admin/users` with `role: "agent"`) -- that endpoint already creates the matching
+`agent_profiles` row (`is_available: false`, no zone yet). Phase 4 adds the endpoints
+to manage that profile afterward:
+
+| Method | Path | Role | Purpose |
+|---|---|---|---|
+| GET | `/api/admin/agents` | admin | List agents, filterable by `?zone_id=` / `?is_available=` |
+| PATCH | `/api/admin/agents/<id>` | admin | Set/change zone, force availability off |
+| GET | `/api/agent/orders` | agent | The caller's own assigned orders (`?status=all` for history) |
+| PATCH | `/api/agent/availability` | agent | Toggle the caller's own availability / update lat-lng |
+
+`<id>` in the admin routes is the agent's user id -- `agent_profiles.user_id` is both
+its primary key and its FK to `users.id`, so there's no separate agent-id namespace.
+
+```bash
+# create an agent (reuses the phase-1 staff-creation endpoint)
+curl -X POST localhost:5000/api/admin/users -H "Authorization: Bearer <admin token>" \
+  -H "Content-Type: application/json" \
+  -d '{"name":"Ravi Kumar","email":"ravi@example.com","password":"password123","role":"agent"}'
+
+# give them a zone -- required before they can receive any assignment
+curl -X PATCH localhost:5000/api/admin/agents/<id> -H "Authorization: Bearer <admin token>" \
+  -H "Content-Type: application/json" -d '{"zone_id": 1}'
+
+# the agent logs in and comes on duty themselves
+curl -X PATCH localhost:5000/api/agent/availability -H "Authorization: Bearer <agent token>" \
+  -H "Content-Type: application/json" -d '{"is_available": true}'
+```
+
+### Auto-assignment
+
+Both order-creation endpoints (`POST /api/orders` and `POST /api/admin/orders`) now
+call `auto_assign()` (`app/orders/assignment.py`) right after the order is created:
+it filters `agent_profiles` down to agents in the order's `pickup_zone_id` with
+`is_available=true`, and picks whichever has gone longest without an assignment
+(`last_assigned_at ASC NULLS FIRST`, with `user_id ASC` as a tiebreak for agents who've
+never been assigned, so the pick is deterministic rather than incidental row order).
+If nobody qualifies, `assigned_agent_id` just stays `null` -- not an error, since a zone
+temporarily having nobody free is a normal operating condition.
+
+Distance-based ranking (the brief's "current location **or** zone") was deliberately
+left out of the core path -- the `or` is explicit permission to skip geocoding, and
+`pickup_lat`/`pickup_lng` don't exist anywhere in the `orders` schema. Zone + round-robin
+alone is fully compliant.
+
+Two more endpoints round this out:
+
+| Method | Path | Role | Purpose |
+|---|---|---|---|
+| POST | `/api/admin/orders/<id>/auto-assign` | admin | Re-run `auto_assign()` -- e.g. for an order that got no agent at confirm time |
+| PATCH | `/api/admin/orders/<id>/assign` | admin | Manually pick a specific agent, overriding auto-assign |
+
+```bash
+# retry auto-assignment once an agent frees up
+curl -X POST localhost:5000/api/admin/orders/<id>/auto-assign -H "Authorization: Bearer <admin token>"
+
+# manually assign to a specific agent regardless of zone/availability
+curl -X PATCH localhost:5000/api/admin/orders/<id>/assign -H "Authorization: Bearer <admin token>" \
+  -H "Content-Type: application/json" -d '{"agent_id": 5}'
+```
+
+Manual assignment doesn't hard-block on the target agent being unavailable or in a
+different zone -- that would defeat the point of an override endpoint that exists
+specifically for the cases auto-assign can't handle. It validates only that the id
+refers to a real agent, and returns non-blocking `warnings` for the unusual cases
+instead (`{"order": {...}, "warnings": ["agent is currently marked unavailable"]}`).
+
+Neither auto- nor manual assignment writes an `order_status_history` row -- assignment
+isn't a tracked status, the enum is delivery-only (phase 5's territory), and that holds
+whether the agent was picked automatically or by an admin override.
+
+On Postgres, `auto_assign()`'s candidate query takes `FOR UPDATE SKIP LOCKED` so two
+orders confirmed in the same zone at nearly the same instant can't both land on the same
+agent; it's gated to only run on the Postgres dialect (`db.engine.dialect.name ==
+"postgresql"`) since SQLite -- what the test suite runs on -- doesn't need it and
+shouldn't be relied on to support it.
 
 ## Quick manual check
 
@@ -153,8 +238,9 @@ curl localhost:5000/api/auth/me -H "Authorization: Bearer <token>"
 
 ## What's here vs. what's next
 
-Phases 1-3 are done: schema, migrations, auth, role guards; zone/rate-card/COD-config
-admin CRUD; and order creation (rate engine, quote, confirm). Auto-assignment, status
-transitions + immutable history, failed-delivery/reschedule, notifications, and the
-frontend are all later phases -- the tables for everything already exist, but the
-business logic on top of them doesn't yet.
+Phases 1-4 are done: schema, migrations, auth, role guards; zone/rate-card/COD-config
+admin CRUD; order creation (rate engine, quote, confirm); and agent accounts, zone +
+round-robin auto-assignment, and manual assignment. Status transitions + immutable
+history, failed-delivery/reschedule, notifications, and the frontend are all later
+phases -- the tables for everything already exist, but the business logic on top of
+them doesn't yet.

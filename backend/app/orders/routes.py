@@ -6,6 +6,7 @@ from app.auth.decorators import role_required
 from app.models import Order
 from app.orders.validation import validate_order_payload
 from app.orders.pricing import price_order
+from app.orders.assignment import auto_assign
 
 orders_bp = Blueprint("orders", __name__)
 
@@ -85,13 +86,15 @@ def confirm():
         cod_surcharge=breakdown["cod_surcharge"],
         total_charge=breakdown["total_charge"],
         # status defaults to OrderStatusEnum.created (see app/models/order.py).
-        # assigned_agent_id stays NULL here -- phase 4 owns auto-assignment,
-        # and no order_status_history row gets written here either -- phase 5
-        # owns the history log. Both are 1-2 line additions to this function
-        # later, not a restructure.
+        # No order_status_history row gets written here -- phase 5 owns the
+        # history log, and assignment (below) isn't a tracked status either
+        # way, per app/orders/assignment.py.
     )
     db.session.add(order)
     db.session.commit()
+    auto_assign(order)  # phase 4: zone + round-robin; leaves assigned_agent_id
+    # NULL (not an error) if nobody's free -- an admin can retry it later via
+    # POST /api/admin/orders/<id>/auto-assign.
     return jsonify(order.to_dict()), 201
 
 

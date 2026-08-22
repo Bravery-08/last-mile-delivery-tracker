@@ -3,6 +3,12 @@ from app.extensions import db
 
 class AgentProfile(db.Model):
     __tablename__ = "agent_profiles"
+    __table_args__ = (
+        # auto_assign() (app/orders/assignment.py) filters on exactly this pair
+        # on every single order confirmation -- the hottest query path phase 4
+        # adds, and worth indexing proactively even at small scale.
+        db.Index("ix_agent_profiles_zone_availability", "zone_id", "is_available"),
+    )
 
     user_id = db.Column(db.Integer, db.ForeignKey("users.id"), primary_key=True)
     zone_id = db.Column(db.Integer, db.ForeignKey("zones.id"), nullable=True)
