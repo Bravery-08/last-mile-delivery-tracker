@@ -1,3 +1,5 @@
+from datetime import date
+
 from flask import Blueprint, request, jsonify
 from flask_jwt_extended import get_jwt_identity, get_jwt
 
@@ -9,6 +11,8 @@ from app.orders.validation import validate_order_payload
 from app.orders.pricing import price_order
 from app.orders.assignment import auto_assign
 from app.orders.status import log_status_change
+from app.orders.reschedule import reschedule_order
+from app.time_utils import today
 
 orders_bp = Blueprint("orders", __name__)
 
@@ -154,4 +158,65 @@ def get_order(order_id):
         # relationship's order_by in app/models/order.py.
         for h in order.status_history
     ]
+    # phase 6: one row per failed-delivery attempt that's been rescheduled.
+    # new_agent_id is null until either auto_assign() (at reschedule time) or
+    # an admin (via /assign or /auto-assign, later) finds someone -- see
+    # app/orders/reschedule.py.
+    payload["reschedule_requests"] = [
+        {
+            "id": r.id,
+            "failed_history_id": r.failed_history_id,
+            "requested_new_date": r.requested_new_date.isoformat(),
+            "new_agent_id": r.new_agent_id,
+            "created_at": r.created_at.isoformat(),
+        }
+        for r in order.reschedule_requests
+    ]
     return jsonify(payload)
+
+
+@orders_bp.post("/<int:order_id>/reschedule")
+@role_required("customer")
+def reschedule(order_id):
+    """Re-entry after a failed delivery attempt (phase 6).
+
+    404 for both a nonexistent order and one belonging to a different
+    customer -- same information-hiding rule get_order() already uses
+    (don't reveal that an order id exists to someone who can't see it).
+    422 for a missing/malformed/non-future date, 409 if the order isn't
+    currently 'failed' -- same 404 -> 422 -> 409 ordering
+    app/agent/routes.py:update_order_status already uses.
+    """
+    customer_id = int(get_jwt_identity())
+    order = db.session.get(Order, order_id)
+    if not order or order.customer_id != customer_id:
+        return jsonify({"error": "order not found"}), 404
+
+    data = request.get_json(silent=True) or {}
+    raw_date = data.get("requested_new_date")
+    if not raw_date:
+        return jsonify({"error": "requested_new_date is required"}), 422
+    try:
+        requested_new_date = date.fromisoformat(str(raw_date))
+    except ValueError:
+        return jsonify({"error": "requested_new_date must be an ISO date (YYYY-MM-DD)"}), 422
+    if requested_new_date <= today():
+        return jsonify({"error": "requested_new_date must be in the future"}), 422
+
+    if order.status != OrderStatusEnum.failed:
+        return jsonify({
+            "error": f"order is '{order.status.value}', not 'failed' -- nothing to reschedule",
+        }), 409
+
+    customer = db.session.get(User, customer_id)
+    entry = reschedule_order(order, customer, requested_new_date)
+
+    return jsonify({
+        "order": order.to_dict(),
+        "reschedule": {
+            "id": entry.id,
+            "requested_new_date": entry.requested_new_date.isoformat(),
+            "new_agent_id": entry.new_agent_id,
+            "reassigned": entry.new_agent_id is not None,
+        },
+    }), 200

@@ -1,11 +1,13 @@
-# Delivery Management System — Phase 5
+# Delivery Management System — Phase 6
 
 Schema, migrations, JWT auth, and role guards (phase 1); admin CRUD for zones,
 zone-areas, rate cards, and COD config (phase 2); the order-creation flow --
 the rate engine, `/orders/quote`, and `/orders` confirm (phase 3); agent
 accounts, zone + round-robin auto-assignment, and manual assignment (phase 4);
-and now the order status lifecycle -- the immutable history log, agent-driven
-status updates, and admin override (phase 5).
+the order status lifecycle -- the immutable history log, agent-driven status
+updates, and admin override (phase 5); and now failed-delivery re-entry --
+the customer-driven reschedule flow, and the two admin paths that close it out
+when no agent was free at reschedule time (phase 6).
 
 ## Setup
 
@@ -87,7 +89,7 @@ You also need at least one zone with mapped area codes
 | POST | `/api/orders/quote` | customer, admin | No -- price preview only |
 | POST | `/api/orders` | customer | Yes -- server recomputes the price, never trusts a client-sent one |
 | GET | `/api/orders` | customer | -- lists the caller's own orders |
-| GET | `/api/orders/<id>` | customer, agent, admin | -- own order (customer) / assigned order (agent) / any order (admin), 404 otherwise. Includes `status_history` as of phase 5 |
+| GET | `/api/orders/<id>` | customer, agent, admin | -- own order (customer) / assigned order (agent) / any order (admin), 404 otherwise. Includes `status_history` (phase 5) and `reschedule_requests` (phase 6) |
 | POST | `/api/admin/orders` | admin | Yes -- creates an order for a given `customer_id`, same pricing engine |
 | GET | `/api/admin/orders` | admin | -- all orders, optionally filtered by `?status=`, `?zone_id=`, `?agent_id=` |
 
@@ -195,8 +197,8 @@ Two more endpoints round this out:
 
 | Method | Path | Role | Purpose |
 |---|---|---|---|
-| POST | `/api/admin/orders/<id>/auto-assign` | admin | Re-run `auto_assign()` -- e.g. for an order that got no agent at confirm time |
-| PATCH | `/api/admin/orders/<id>/assign` | admin | Manually pick a specific agent, overriding auto-assign |
+| POST | `/api/admin/orders/<id>/auto-assign` | admin | Re-run `auto_assign()` -- e.g. for an order that got no agent at confirm time. Also the phase-6 retry path for a `failed` order once someone frees up (see "Failed delivery & reschedule" below) |
+| PATCH | `/api/admin/orders/<id>/assign` | admin | Manually pick a specific agent, overriding auto-assign. Same phase-6 behavior for a `failed` order |
 
 ```bash
 # retry auto-assignment once an agent frees up
@@ -230,7 +232,8 @@ created -> picked_up -> in_transit -> out_for_delivery -> delivered   (terminal)
                                             |
                                           failed   (terminal for this attempt --
                                                      re-entry to picked_up is
-                                                     phase 6's reschedule flow)
+                                                     phase 6's reschedule flow,
+                                                     see below)
 ```
 
 | Method | Path | Role | Purpose |
@@ -272,6 +275,64 @@ instead of one: the order's own customer, its currently assigned agent, and any 
 Everyone else still gets a 404, not a 403 -- same information-hiding rule the route
 already used pre-phase-5 for other customers.
 
+## Failed delivery & reschedule (phase 6)
+
+An order stuck at `failed` doesn't get moved by the agent themselves -- there's no
+agent-legal transition out of it (see `ALLOWED_TRANSITIONS` above). It moves forward
+one of three ways, all converging on the same re-entry: back to `picked_up`, since the
+package never physically left the pipeline after a failed attempt -- there's no new
+pickup event to wait for, so the redelivery resumes from `picked_up` rather than
+restarting at `created`.
+
+| Method | Path | Role | Purpose |
+|---|---|---|---|
+| POST | `/api/orders/<id>/reschedule` | customer, must own the order | Records a new date, re-runs `auto_assign()` |
+| PATCH | `/api/admin/orders/<id>/assign` | admin | Same manual-assign endpoint from phase 4 -- now `failed`-aware |
+| POST | `/api/admin/orders/<id>/auto-assign` | admin | Same retry endpoint from phase 4 -- now `failed`-aware |
+
+```bash
+# customer reschedules after a failed delivery
+curl -X POST localhost:5000/api/orders/<id>/reschedule -H "Authorization: Bearer <customer token>" \
+  -H "Content-Type: application/json" -d '{"requested_new_date": "2026-09-01"}'
+```
+
+All three paths share `app/orders/reschedule.py`:
+
+- **`reschedule_order()`** -- the customer's own call. It records a `reschedule_requests`
+  row (linked to the *most recent* `failed` history row -- an order can fail more than
+  once, and each attempt gets its own row) and updates `orders.scheduled_delivery_date`
+  first, committing that on its own, so the customer's request is durable even if
+  assignment fails right after. Then it re-runs `auto_assign()` (the same phase-4
+  function, unchanged). If that finds someone, `reschedule_requests.new_agent_id` and
+  `orders.assigned_agent_id` are both set and `log_status_change()` writes a `picked_up`
+  history row with the customer as actor. `requested_new_date` must be a real future
+  date (UTC, matching `app/time_utils.today()`) or the request never gets this far --
+  `422` before the `409` "not currently failed" check even applies.
+
+- **If nobody's free**, `reschedule_order()` deliberately leaves `orders.status` at
+  `failed` rather than logging `picked_up` with `assigned_agent_id` still `null` --
+  that would claim someone has the package when nobody does. The reschedule request and
+  the new date are still saved; the response says so (`"reassigned": false`,
+  `"new_agent_id": null`), and it's now an admin's job to finish it.
+
+- **`reenter_after_manual_or_retried_assignment()`** is the shared tail for that admin
+  half: both `manual_assign_order()` (`PATCH /assign`) and `trigger_auto_assign()`
+  (`POST /auto-assign`) call it after landing an agent on an order. It's a no-op for
+  every status except `failed` -- routine phase-4 assignment of a fresh `created` order
+  is completely untouched. For a `failed` order, it logs the same `picked_up` re-entry
+  (admin as actor this time) and links the open `reschedule_requests` row (the one with
+  `new_agent_id` still `null`) if one exists. It doesn't require one to exist, either --
+  an admin can reassign a failed order directly, without the customer ever having called
+  `/reschedule` first.
+
+`GET /api/orders/<id>` grows one more key alongside `status_history`:
+`reschedule_requests`, oldest first, each with `requested_new_date`, `new_agent_id`
+(`null` until someone closes the loop), and `failed_history_id`.
+
+Reschedule attempts aren't capped -- every attempt is fully audited via
+`order_status_history` and `reschedule_requests` regardless of how many times a given
+order fails, so there was nothing to gain from adding a limit the brief never asked for.
+
 ## Quick manual check
 
 ```bash
@@ -289,10 +350,13 @@ curl localhost:5000/api/auth/me -H "Authorization: Bearer <token>"
 
 ## What's here vs. what's next
 
-Phases 1-5 are done: schema, migrations, auth, role guards; zone/rate-card/COD-config
+Phases 1-6 are done: schema, migrations, auth, role guards; zone/rate-card/COD-config
 admin CRUD; order creation (rate engine, quote, confirm); agent accounts, zone +
-round-robin auto-assignment, and manual assignment; and the status lifecycle -- immutable
-history log, agent-driven status updates, and admin override. Failed-delivery/reschedule,
-real notifications (Celery, email + SMS, and actually writing to the `notifications`
-table), and the frontend are all later phases -- the tables and, for notifications, even
-the call site already exist, but the business logic behind them doesn't yet.
+round-robin auto-assignment, and manual assignment; the status lifecycle -- immutable
+history log, agent-driven status updates, and admin override; and failed-delivery
+re-entry -- customer-driven reschedule plus the two admin paths that close it out when
+no agent was free at reschedule time. Real notifications (Celery, email + SMS, and
+actually writing to the `notifications` table) and the frontend are the remaining
+phases -- the table and the call site (`notify.delay(...)` inside `log_status_change()`)
+already exist, and now fire correctly on every reschedule-driven re-entry too, but the
+business logic that actually sends anything doesn't exist yet.

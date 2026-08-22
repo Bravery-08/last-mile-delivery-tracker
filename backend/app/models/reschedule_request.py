@@ -12,6 +12,6 @@ class RescheduleRequest(db.Model):
     new_agent_id = db.Column(db.Integer, db.ForeignKey("users.id"), nullable=True)
     created_at = db.Column(db.DateTime, default=utcnow, nullable=False)
 
-    order = db.relationship("Order")
+    order = db.relationship("Order", back_populates="reschedule_requests")
     failed_history = db.relationship("OrderStatusHistory")
     new_agent = db.relationship("User", foreign_keys=[new_agent_id])

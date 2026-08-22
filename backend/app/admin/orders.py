@@ -10,6 +10,7 @@ from app.orders.validation import validate_order_payload
 from app.orders.pricing import price_order
 from app.orders.assignment import auto_assign
 from app.orders.status import log_status_change
+from app.orders.reschedule import reenter_after_manual_or_retried_assignment
 from app.time_utils import utcnow
 
 
@@ -137,8 +138,14 @@ def manual_assign_order(order_id):
     Also bumps the agent's last_assigned_at, same as auto_assign(), so a
     manually-assigned agent doesn't look artificially overdue and get
     immediately re-picked by the next auto-assign in their zone. Like
-    auto_assign(), this never writes an order_status_history row -- see
-    app/orders/assignment.py.
+    auto_assign(), this never writes an order_status_history row on its
+    own -- see app/orders/assignment.py.
+
+    phase 6 exception: if the order is currently 'failed', assigning it an
+    agent here IS a re-entry into the delivery lifecycle (see
+    app/orders/reschedule.py), so this does log a 'picked_up' history row
+    in that one case -- and links the open reschedule_requests row, if
+    there is one, so it doesn't sit with new_agent_id NULL forever.
     """
     order = db.session.get(Order, order_id)
     if not order:
@@ -169,6 +176,9 @@ def manual_assign_order(order_id):
     profile.last_assigned_at = utcnow()
     db.session.commit()
 
+    admin = db.session.get(User, int(get_jwt_identity()))
+    reenter_after_manual_or_retried_assignment(order, profile.user_id, admin, via="manual assignment")
+
     return jsonify({"order": order.to_dict(), "warnings": warnings})
 
 
@@ -180,6 +190,11 @@ def trigger_auto_assign(order_id):
     an admin who just wants the round-robin to re-run. "No candidates
     available" is a 200 with assigned: false, not an error -- a zone
     temporarily having nobody free is a normal operating condition.
+
+    phase 6 exception: same as manual_assign_order() above -- if the order
+    is currently 'failed' and this retry actually lands an agent, that's a
+    re-entry into the lifecycle, so it logs a 'picked_up' history row and
+    links the open reschedule_requests row (see app/orders/reschedule.py).
     """
     order = db.session.get(Order, order_id)
     if not order:
@@ -189,7 +204,27 @@ def trigger_auto_assign(order_id):
 
     agent = auto_assign(order)
     if not agent:
-        return jsonify({"assigned": False, "message": "no available agent in pickup zone"})
+        # Same phase-6 staleness issue as app/orders/reschedule.py's
+        # reschedule_order(): auto_assign() finding nobody is a no-op on
+        # order.assigned_agent_id, which is correct the first time an order
+        # is ever assigned (the field starts NULL) but leaves a stale
+        # pointer to the previously-failed agent if this retry is for a
+        # 'failed' order. Only relevant for 'failed' orders -- for every
+        # other status this retry can't find nobody without the field
+        # already having been NULL to begin with, since nothing else sets
+        # assigned_agent_id without also finding a real agent.
+        if order.status == OrderStatusEnum.failed and order.assigned_agent_id is not None:
+            order.assigned_agent_id = None
+            db.session.commit()
+        return jsonify({
+            "assigned": False,
+            "message": "no available agent in pickup zone",
+            "order": order.to_dict(),
+        })
+
+    admin = db.session.get(User, int(get_jwt_identity()))
+    reenter_after_manual_or_retried_assignment(order, agent.user_id, admin, via="auto-assign retry")
+
     return jsonify({"assigned": True, "agent_id": agent.user_id, "order": order.to_dict()})
 
 

@@ -57,6 +57,16 @@ class Order(db.Model):
         order_by="OrderStatusHistory.created_at",
     )
 
+    # phase 6 -- mirrors status_history above. Populated by
+    # app/orders/reschedule.py; surfaced on GET /orders/<id> alongside
+    # status_history (see app/orders/routes.py:get_order).
+    reschedule_requests = db.relationship(
+        "RescheduleRequest",
+        back_populates="order",
+        cascade="all, delete-orphan",
+        order_by="RescheduleRequest.created_at",
+    )
+
     def to_dict(self):
         return {
             "id": self.id,
