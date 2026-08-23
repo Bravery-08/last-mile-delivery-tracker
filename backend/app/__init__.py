@@ -1,4 +1,5 @@
 from flask import Flask
+from flask_cors import CORS
 
 from app.config import config_by_name
 from app.extensions import db, migrate, jwt, bcrypt, celery
@@ -33,6 +34,17 @@ def create_app(env_name="development"):
     jwt.init_app(app)
     bcrypt.init_app(app)
 
+    # Phase 8: the Vue frontend runs on its own origin (Vite dev server in
+    # development, a separate Vercel domain in production), so every /api/*
+    # response needs CORS headers or the browser blocks the response before
+    # the frontend ever sees it. Scoped to /api/* only (not the whole app --
+    # there's nothing else to protect here, but no reason to widen it) and to
+    # CORS_ORIGINS from config (see app/config.py), not "*" -- credentials-free
+    # requests would work with a wildcard, but keeping it to a real allowlist
+    # means adding Authorization-header auth later never requires touching
+    # this line.
+    CORS(app, resources={r"/api/*": {"origins": app.config["CORS_ORIGINS"]}})
+
     # Phase 7: configure Celery before anything below has a chance to import
     # app.notifications.tasks -- app.orders.status does, transitively, via
     # the blueprint imports just below it. @celery.task binds to whatever
@@ -59,7 +71,11 @@ def create_app(env_name="development"):
 
     from app.auth.routes import auth_bp
     from app.admin.routes import admin_bp
-    from app.admin import zones, rate_cards, cod_config, orders as admin_orders, agents as admin_agents  # noqa: F401 -- registers routes on admin_bp
+    from app.admin import (  # noqa: F401 -- each import registers routes on admin_bp
+        zones, rate_cards, cod_config,
+        orders as admin_orders, agents as admin_agents,
+        customers as admin_customers,  # phase 8: customer picker for create-order-for-customer
+    )
     from app.orders.routes import orders_bp
     from app.agent.routes import agent_bp
 

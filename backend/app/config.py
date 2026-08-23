@@ -6,6 +6,13 @@ class BaseConfig:
     SQLALCHEMY_TRACK_MODIFICATIONS = False
     JWT_SECRET_KEY = os.environ.get("JWT_SECRET_KEY", "dev-secret-change-me")
     JWT_ACCESS_TOKEN_EXPIRES = timedelta(hours=8)
+    # Phase 8: allowed frontend origin(s) for CORS -- comma-separated if you
+    # need more than one (e.g. a Vercel preview URL alongside the production
+    # domain). Defaults to Vite's default dev port so `npm run dev` talks to
+    # a locally-run API with zero config.
+    CORS_ORIGINS = [
+        o.strip() for o in os.environ.get("FRONTEND_URL", "http://localhost:5173").split(",") if o.strip()
+    ]
 
 
 class DevelopmentConfig(BaseConfig):

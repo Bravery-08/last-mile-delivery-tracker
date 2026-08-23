@@ -1,4 +1,4 @@
-# Delivery Management System — Phase 7
+# Delivery Management System — Phase 8 (complete)
 
 Schema, migrations, JWT auth, and role guards (phase 1); admin CRUD for zones,
 zone-areas, rate cards, and COD config (phase 2); the order-creation flow --
@@ -7,9 +7,11 @@ accounts, zone + round-robin auto-assignment, and manual assignment (phase 4);
 the order status lifecycle -- the immutable history log, agent-driven status
 updates, and admin override (phase 5); failed-delivery re-entry -- the
 customer-driven reschedule flow, and the two admin paths that close it out
-when no agent was free at reschedule time (phase 6); and now real
-notifications -- a Celery task, email + SMS via pluggable provider adapters,
-and every attempt logged to the `notifications` table (phase 7).
+when no agent was free at reschedule time (phase 6); real notifications -- a
+Celery task, email + SMS via pluggable provider adapters, and every attempt
+logged to the `notifications` table (phase 7); and now the Vue 3 frontend
+covering all four role surfaces, plus the two backend additions it needed --
+a customer picker endpoint and CORS (phase 8).
 
 ## Setup
 
@@ -28,6 +30,12 @@ As of phase 7 you also need Redis reachable at `REDIS_URL` (default
 `redis://localhost:6379/0`) to run the Celery worker that sends notifications -- see
 "Notifications" below. It's not needed to run the test suite (`CELERY_TASK_ALWAYS_EAGER`
 sidesteps it there), only for `flask run` + the worker together.
+
+As of phase 8, `.env` also has `FRONTEND_URL` (default `http://localhost:5173`,
+Vite's default dev port) -- this is where CORS gets its allowlist from, so the
+Vue frontend's origin has to match it or the browser blocks every request
+before the API's response is ever read. Comma-separate multiple origins (e.g.
+a deployed frontend URL alongside localhost) if you need more than one.
 
 You need a real Postgres database (local via Docker, or a free Neon/Supabase instance) —
 this schema relies on native Postgres `ENUM` types, so SQLite won't fully represent it
@@ -416,6 +424,30 @@ Redis or worker. `tests/test_notifications.py` monkeypatches the provider getter
 nothing ever hits a real email/SMS API, and asserts against the `notifications` table
 directly.
 
+## Frontend (phase 8)
+
+The Vue 3 SPA lives in `../frontend` — see `frontend/README.md` for setup, structure,
+and design notes. It's a separate npm project; nothing here changes how the backend
+runs on its own. Two things were added on this side specifically so the frontend had
+what it needed:
+
+```bash
+# customer picker for "create order for customer" -- POST /api/admin/orders takes a
+# customer_id, but there was previously no way for the admin UI to look one up
+curl "localhost:5000/api/admin/customers?search=asha" -H "Authorization: Bearer <admin token>"
+```
+
+- **`GET /api/admin/customers?search=`** (`app/admin/customers.py`) -- matches on name
+  or email, case-insensitive, capped at 20 results. It's a type-ahead picker, not a
+  directory, so it doesn't paginate; narrow the search instead.
+- **CORS** (`flask-cors`, `app/__init__.py`), scoped to `/api/*` and driven by the new
+  `FRONTEND_URL` env var (see "Setup" above) rather than a wildcard -- the frontend runs
+  on its own origin (Vite dev server, or a separate deployed domain), so every response
+  needs the right headers or the browser drops it before the frontend ever sees it.
+
+`GET /api/admin/agents` (phase 4) needed no changes -- the assign modal and the
+"filter by agent" control on All Orders reuse it as-is.
+
 ## Quick manual check
 
 ```bash
@@ -433,12 +465,17 @@ curl localhost:5000/api/auth/me -H "Authorization: Bearer <token>"
 
 ## What's here vs. what's next
 
-Phases 1-7 are done: schema, migrations, auth, role guards; zone/rate-card/COD-config
+All 8 phases are done: schema, migrations, auth, role guards; zone/rate-card/COD-config
 admin CRUD; order creation (rate engine, quote, confirm); agent accounts, zone +
 round-robin auto-assignment, and manual assignment; the status lifecycle -- immutable
 history log, agent-driven status updates, and admin override; failed-delivery re-entry
 -- customer-driven reschedule plus the two admin paths that close it out when no agent
-was free at reschedule time; and now real notifications -- a Celery task that sends
+was free at reschedule time; real notifications -- a Celery task that sends
 email + SMS on every status change via pluggable provider adapters, logging every
-attempt to the `notifications` table. The frontend (Vue 3, all four role surfaces) is
-the one remaining phase.
+attempt to the `notifications` table; and now the Vue 3 frontend (`../frontend`)
+covering all four role surfaces -- public, customer, agent, and admin -- plus the
+customer-picker endpoint and CORS setup it needed on this side.
+
+What's left is packaging, not building: a deployed environment (see `frontend/README.md`
+and this file's "Setup" for what each side needs), and the system-design write-up called
+for in the original brief.
