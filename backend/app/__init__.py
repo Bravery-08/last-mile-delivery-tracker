@@ -84,6 +84,27 @@ def create_app(env_name="development"):
     app.register_blueprint(orders_bp, url_prefix="/api/orders")
     app.register_blueprint(agent_bp, url_prefix="/api/agent")
 
+    # Phase 9: Render/Railway (and most PaaS targets) poll a health-check path
+    # to decide whether a freshly-deployed instance is actually ready before
+    # routing traffic to it, and to catch a still-running-but-broken instance
+    # later. Deliberately outside /api -- it's an infra concern, not part of
+    # the application API, so it isn't behind CORS or subject to /api/*
+    # error-shape conventions. Checks real DB connectivity (not just "the
+    # process is alive") since a misconfigured DATABASE_URL after a deploy is
+    # exactly the kind of failure this needs to surface -- see the
+    # implementation plan's "Deploy" section and backend/README.md's
+    # "Deploying" section for how this gets wired into each platform.
+    from sqlalchemy import text
+
+    @app.route("/health")
+    def health():
+        try:
+            db.session.execute(text("SELECT 1"))
+            return {"status": "ok"}, 200
+        except Exception as e:
+            app.logger.exception(e)
+            return {"status": "error", "detail": "database unreachable"}, 503
+
     from app.errors import register_error_handlers
     register_error_handlers(app)
 
