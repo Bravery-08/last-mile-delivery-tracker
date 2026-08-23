@@ -45,15 +45,23 @@ def assert_valid_transition(current_status, new_status):
 
 
 def _queue_notification(order, new_status):
-    """Placeholder for phase 7 (Celery task, email + SMS wiring, and the
-    `notifications` table -- app/models/notification.py already exists but
-    nothing writes to it yet). Deliberately a plain no-op rather than a
-    stub external dependency: there's no Celery/Redis in requirements.txt
-    at this point in the build, and adding either here would be scope
-    creep into phase 7's job. This is the one call site phase 7 needs to
-    change -- log_status_change() itself won't need to.
+    """Phase 7: hands off to the notify Celery task
+    (app/notifications/tasks.py), which renders the per-status template and
+    sends email + SMS, logging the outcome to the notifications table.
+
+    new_status.value (a plain string) is passed rather than the enum member
+    itself -- Celery serializes task arguments to JSON, and .delay() should
+    never depend on how a custom type happens to serialize.
+
+    Imported here rather than at module level purely for import order, not
+    circularity: app.notifications.tasks itself imports fine at any point,
+    but app/__init__.py:create_app() must configure Celery's Task class
+    before app.notifications.tasks is first imported anywhere (see its
+    comment) -- a lazy import here means this module never has to care
+    whether that's already happened yet.
     """
-    pass
+    from app.notifications.tasks import notify
+    notify.delay(order.id, new_status.value)
 
 
 def log_status_change(order, new_status, actor, note=None):

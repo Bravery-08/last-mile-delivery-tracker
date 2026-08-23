@@ -41,7 +41,7 @@ def admin_token(app, client):
 def customer_token(client):
     client.post(
         "/api/auth/register",
-        json={"name": "Customer", "email": "customer@example.com", "password": "password123"},
+        json={"name": "Customer", "email": "customer@example.com", "password": "password123", "phone": "9000000000"},
     )
     res = client.post("/api/auth/login", json={"email": "customer@example.com", "password": "password123"})
     return res.json["access_token"]

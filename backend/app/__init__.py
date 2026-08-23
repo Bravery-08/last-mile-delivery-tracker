@@ -1,7 +1,27 @@
 from flask import Flask
 
 from app.config import config_by_name
-from app.extensions import db, migrate, jwt, bcrypt
+from app.extensions import db, migrate, jwt, bcrypt, celery
+
+
+class _FlaskContextTask(celery.Task):
+    """Wraps every task run in an app context for whichever Flask app is
+    currently on celery.flask_app -- looked up at *call* time, not closed
+    over at class-definition time.
+
+    That matters because @celery.task (in app/notifications/tasks.py) only
+    ever runs once per process -- Python caches the module after its first
+    import -- but create_app() runs once per *test* (see conftest.py's
+    `app` fixture), each with a brand-new Flask app. If this class closed
+    over a specific `app` variable instead, every test after the first
+    would run notify() inside test #1's already-torn-down app context.
+    celery.flask_app gets reassigned on every create_app() call instead, so
+    each test's tasks always run against that test's own app.
+    """
+
+    def __call__(self, *args, **kwargs):
+        with celery.flask_app.app_context():
+            return self.run(*args, **kwargs)
 
 
 def create_app(env_name="development"):
@@ -13,8 +33,29 @@ def create_app(env_name="development"):
     jwt.init_app(app)
     bcrypt.init_app(app)
 
+    # Phase 7: configure Celery before anything below has a chance to import
+    # app.notifications.tasks -- app.orders.status does, transitively, via
+    # the blueprint imports just below it. @celery.task binds to whatever
+    # celery.Task is at decoration time, so this has to run first, or the
+    # notify task registers without the Flask-app-context wrapper at all.
+    celery.conf.update(
+        broker_url=app.config["REDIS_URL"],
+        result_backend=app.config["REDIS_URL"],
+        task_always_eager=app.config.get("CELERY_TASK_ALWAYS_EAGER", False),
+        task_eager_propagates=app.config.get("CELERY_TASK_EAGER_PROPAGATES", False),
+    )
+    celery.Task = _FlaskContextTask
+    celery.flask_app = app  # _FlaskContextTask reads this per-call -- see its docstring
+
     # Import models so they register on db.metadata before migrations/create_all run.
     from app import models  # noqa: F401
+
+    # Phase 7: registers @celery.task(notify) against the now-configured
+    # celery app. Needed here explicitly (not just via app.orders.status's
+    # own import of it) because the worker process (celery_worker.py) calls
+    # create_app() but never calls a route that would trigger that import --
+    # without this line the worker boots with an empty task registry.
+    from app.notifications import tasks  # noqa: F401
 
     from app.auth.routes import auth_bp
     from app.admin.routes import admin_bp

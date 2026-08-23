@@ -1,13 +1,15 @@
-# Delivery Management System — Phase 6
+# Delivery Management System — Phase 7
 
 Schema, migrations, JWT auth, and role guards (phase 1); admin CRUD for zones,
 zone-areas, rate cards, and COD config (phase 2); the order-creation flow --
 the rate engine, `/orders/quote`, and `/orders` confirm (phase 3); agent
 accounts, zone + round-robin auto-assignment, and manual assignment (phase 4);
 the order status lifecycle -- the immutable history log, agent-driven status
-updates, and admin override (phase 5); and now failed-delivery re-entry --
-the customer-driven reschedule flow, and the two admin paths that close it out
-when no agent was free at reschedule time (phase 6).
+updates, and admin override (phase 5); failed-delivery re-entry -- the
+customer-driven reschedule flow, and the two admin paths that close it out
+when no agent was free at reschedule time (phase 6); and now real
+notifications -- a Celery task, email + SMS via pluggable provider adapters,
+and every attempt logged to the `notifications` table (phase 7).
 
 ## Setup
 
@@ -21,6 +23,11 @@ cp .env.example .env
 # JWT_SECRET_KEY with:
 python3 -c "import secrets; print(secrets.token_hex(32))"
 ```
+
+As of phase 7 you also need Redis reachable at `REDIS_URL` (default
+`redis://localhost:6379/0`) to run the Celery worker that sends notifications -- see
+"Notifications" below. It's not needed to run the test suite (`CELERY_TASK_ALWAYS_EAGER`
+sidesteps it there), only for `flask run` + the worker together.
 
 You need a real Postgres database (local via Docker, or a free Neon/Supabase instance) —
 this schema relies on native Postgres `ENUM` types, so SQLite won't fully represent it
@@ -253,8 +260,8 @@ curl -X PATCH localhost:5000/api/admin/orders/<id>/override-status -H "Authoriza
 
 Both routes funnel through one write path, `log_status_change()` in `app/orders/status.py`
 -- it updates the denormalized `orders.status` and inserts the immutable
-`order_status_history` row together, then queues the notification (a no-op placeholder
-today; phase 7 wires it to actually send email/SMS). That same function also fires once
+`order_status_history` row together, then queues the notification (email + SMS, as of
+phase 7 -- see "Notifications" below). That same function also fires once
 more, silently, at order confirmation (`POST /api/orders` and `POST /api/admin/orders`)
 to write the very first history row (`status: "created"`), so every order's timeline has
 a real starting point instead of picking up mid-story at `picked_up`.
@@ -333,6 +340,82 @@ Reschedule attempts aren't capped -- every attempt is fully audited via
 `order_status_history` and `reschedule_requests` regardless of how many times a given
 order fails, so there was nothing to gain from adding a limit the brief never asked for.
 
+## Notifications (phase 7)
+
+Every call to `log_status_change()` -- agent-driven updates, admin override, order
+confirmation, and phase 6's reschedule re-entry -- queues a Celery task that sends the
+customer an email and an SMS about the new status, and logs the outcome (success or
+failure) as a row in `notifications`. This is the first phase that actually needs
+Celery/Redis running; phases 1-6 only ever queued the notification
+(`app/orders/status.py`'s `_queue_notification()` was a no-op placeholder until now).
+
+### Running it locally
+
+```bash
+redis-server                                     # or: docker run -p 6379:6379 redis
+celery -A celery_worker.celery worker --loglevel=info    # second terminal
+flask run                                        # third terminal, same as before
+```
+
+`celery_worker.py` (repo root) exists purely as a CLI entrypoint -- it calls
+`create_app()` for the side effect of configuring Celery's broker/backend URL and
+registering the `notify` task, not for the Flask app object itself.
+
+### Providers
+
+Both channels are pluggable via env vars, so swapping providers never touches
+`app/notifications/tasks.py`:
+
+| Var | Values | Default |
+|---|---|---|
+| `EMAIL_PROVIDER` | `brevo`, `smtp` | `brevo` |
+| `SMS_PROVIDER` | `fast2sms`, `msg91` | `fast2sms` |
+
+Brevo needs no domain verification to start sending, just a verified sender email in
+your dashboard and an API key. Plain SMTP (`smtp`) works with a Gmail account -- turn on
+2-Step Verification, then generate a 16-char app password at
+`myaccount.google.com/apppasswords`; the regular account password no longer
+authenticates over SMTP.
+
+For SMS, Fast2SMS's "Quick" route (the default) sends without DLT registration (India's
+mandatory SMS sender/template registration with TRAI) since it routes through an
+international carrier -- no signup wait, but it costs more per message than a
+DLT-registered route, and messages can go through a manual review step that only runs
+during Fast2SMS's own working hours. That's worth knowing about well before a live demo,
+not the day of. MSG91 (`SMS_PROVIDER=msg91`) is the DLT-compliant alternative -- it needs
+a template ("flow") created in your MSG91 dashboard first, more setup, but no reliance on
+anyone's manual review queue.
+
+Set `NOTIFY_DRY_RUN=true` to exercise the whole pipeline -- task fires, template renders,
+a `notifications` row gets written -- without calling any real provider API. Useful
+before you've signed up for any of the above, or as a fallback if a provider doesn't
+cooperate right before you need it to.
+
+### Design notes
+
+- **Both channels fire on every status change**, not a per-status channel matrix --
+  keeps the task and the six templates (`app/notifications/templates.py`) uniform. A
+  missing email or phone on the customer's account logs that channel as `failed` (with
+  an empty `recipient`) rather than skipping it silently or raising.
+- **No automatic Celery retry on the task as a whole.** If email succeeds and SMS fails
+  (or vice versa), retrying the whole task would re-send the channel that already went
+  out -- each channel is caught and logged independently instead. A provider failure
+  (bad API response, missing env var, network timeout -- anything) is always caught and
+  logged as a `failed` row; it never propagates back into the request that changed the
+  order's status.
+- **The reschedule *request* itself doesn't get its own template** -- the customer just
+  submitted it, so they already know. The two events worth notifying on are still just
+  `failed` (something went wrong) and `picked_up` again once an agent starts the new
+  attempt, both of which already run through this same path.
+
+### Testing
+
+`TestingConfig` sets `CELERY_TASK_ALWAYS_EAGER` (`app/config.py`), so `notify.delay(...)`
+runs synchronously, in-process, the instant it's called -- the test suite needs no real
+Redis or worker. `tests/test_notifications.py` monkeypatches the provider getters so
+nothing ever hits a real email/SMS API, and asserts against the `notifications` table
+directly.
+
 ## Quick manual check
 
 ```bash
@@ -350,13 +433,12 @@ curl localhost:5000/api/auth/me -H "Authorization: Bearer <token>"
 
 ## What's here vs. what's next
 
-Phases 1-6 are done: schema, migrations, auth, role guards; zone/rate-card/COD-config
+Phases 1-7 are done: schema, migrations, auth, role guards; zone/rate-card/COD-config
 admin CRUD; order creation (rate engine, quote, confirm); agent accounts, zone +
 round-robin auto-assignment, and manual assignment; the status lifecycle -- immutable
-history log, agent-driven status updates, and admin override; and failed-delivery
-re-entry -- customer-driven reschedule plus the two admin paths that close it out when
-no agent was free at reschedule time. Real notifications (Celery, email + SMS, and
-actually writing to the `notifications` table) and the frontend are the remaining
-phases -- the table and the call site (`notify.delay(...)` inside `log_status_change()`)
-already exist, and now fire correctly on every reschedule-driven re-entry too, but the
-business logic that actually sends anything doesn't exist yet.
+history log, agent-driven status updates, and admin override; failed-delivery re-entry
+-- customer-driven reschedule plus the two admin paths that close it out when no agent
+was free at reschedule time; and now real notifications -- a Celery task that sends
+email + SMS on every status change via pluggable provider adapters, logging every
+attempt to the `notifications` table. The frontend (Vue 3, all four role surfaces) is
+the one remaining phase.
