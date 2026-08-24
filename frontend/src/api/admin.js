@@ -32,4 +32,8 @@ export const adminApi = {
   // pickers (agents already existed; customers is the phase-8 addition)
   listAgents: (params = {}) => client.get('/admin/agents', { params }).then((r) => r.data),
   listCustomers: (params = {}) => client.get('/admin/customers', { params }).then((r) => r.data),
+
+  // staff accounts (agents/admins) -- there's no self-signup for either role
+  createStaffUser: (payload) => client.post('/admin/users', payload).then((r) => r.data),
+  updateAgent: (agentId, payload) => client.patch(`/admin/agents/${agentId}`, payload).then((r) => r.data),
 }

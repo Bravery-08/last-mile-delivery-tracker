@@ -15,6 +15,7 @@ import RateCardsView from '@/views/admin/RateCardsView.vue'
 import CodConfigView from '@/views/admin/CodConfigView.vue'
 import AllOrdersView from '@/views/admin/AllOrdersView.vue'
 import CreateOrderView from '@/views/admin/CreateOrderView.vue'
+import StaffView from '@/views/admin/StaffView.vue'
 
 import ForbiddenView from '@/views/ForbiddenView.vue'
 import NotFoundView from '@/views/NotFoundView.vue'
@@ -44,6 +45,7 @@ const routes = [
   { path: '/admin/cod-config', name: 'admin-cod-config', component: CodConfigView, meta: { role: 'admin' } },
   { path: '/admin/orders', name: 'admin-orders', component: AllOrdersView, meta: { role: 'admin' } },
   { path: '/admin/orders/new', name: 'admin-new-order', component: CreateOrderView, meta: { role: 'admin' } },
+  { path: '/admin/staff', name: 'admin-staff', component: StaffView, meta: { role: 'admin' } },
 
   { path: '/403', name: 'forbidden', component: ForbiddenView },
   { path: '/:pathMatch(.*)*', name: 'not-found', component: NotFoundView },

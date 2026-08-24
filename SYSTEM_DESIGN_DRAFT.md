@@ -1,104 +1,27 @@
-# System design write-up — draft outline
+# System Design Write-Up
 
-**Not the final write-up.** This is a section-by-section scaffold — what to
-say and where the supporting detail lives in the actual code — so turning it
-into your own 800-word prose is fast. Write the real thing in your own
-words; this deliverable is what's supposed to demonstrate you understand
-your own system, not mine.
+## Rate calculation engine
 
-Target: 800 words max. Suggested budget below sums to ~750, leaving room to
-tighten rather than cut something out entirely.
+Pricing lives entirely in one function, `price_order()` in `app/orders/pricing.py`, and both `POST /orders/quote` and `POST /orders` (confirm) call it — nothing else in the codebase computes a price. The rate structure itself is two small, fully admin-editable tables: a four-row `rate_cards` matrix (B2B/B2C × intra-zone/inter-zone) holding a base charge and a per-kg rate, and a two-row `cod_surcharge_config` table (flat or percentage, per order type). Nothing is hardcoded — an admin can retune every number without a deploy.
 
----
+Given a request, the function resolves the pickup and drop area codes to zones, computes volumetric weight as (L×B×H)/5000, bills on whichever of actual or volumetric weight is higher, determines whether the pickup and drop zones match (intra) or differ (inter), looks up the matching rate card row, and — if the order is COD — adds the configured surcharge on top.
 
-## Rate calculation engine (~200 words)
+The detail worth calling out specifically: `/quote` and confirm run the identical function. Confirm never reads a price field from the request body at all — it recomputes from the order details the client actually submitted, so there is no way to tamper with a quoted price in devtools and have it stick. That is what makes "shown before the customer confirms" a real guarantee rather than a UI nicety. Currency math also runs in `Decimal` rather than `float`, with the incoming JSON weight routed through `str()` before conversion, specifically to avoid binary-float rounding reappearing in a charged amount. The cost of this design is one extra round trip for the quote step — a reasonable trade for closing a price-tampering hole at the API layer rather than relying on the frontend to behave.
 
-- **What:** admin-configurable `rate_cards` — a 4-row matrix
-  (`order_type` × `zone_relation`, i.e. B2B/B2C × intra/inter), plus
-  `cod_surcharge_config` (flat or percentage, per `order_type`), both edited
-  by admin, both read fresh on every quote — no hardcoded pricing anywhere.
-- **How a price gets computed** (`app/orders/pricing.py:price_order()`):
-  resolve zones from area codes → volumetric weight
-  `(L×B×H)/5000` → bill on the higher of actual vs. volumetric →
-  look up the matching rate card → add COD surcharge if applicable.
-- **The detail worth a sentence of its own:** `/orders/quote` and `/orders`
-  (confirm) call the *exact same function*. The confirm endpoint recomputes
-  the price from the submitted order fields rather than trusting anything
-  the quote call returned — there is no price field in the request body
-  this function ever reads. That's what actually makes "shown before the
-  customer confirms" safe rather than just a UI nicety.
-- **One more precision note if you have room:** currency math runs in
-  `Decimal`, and `billed_weight` (a plain float from JSON) is routed through
-  `str()` before being promoted to `Decimal` — avoids binary-float noise
-  silently reappearing in charged amounts.
-- **Trade-off to name:** the two-step quote/confirm costs one extra round
-  trip in exchange for closing a client-side price-tampering hole.
+## Zone detection approach
 
-## Zone detection approach (~150 words)
+Zones are just a table: `zone_areas` maps a pincode or locality code to a zone ID, and an admin populates it by adding rows, not by drawing geo-boundaries. I chose this over a geocoding-API-based approach deliberately — it removes an external dependency and its reliability, cost, and rate-limit risk from the order-creation path entirely, and it matches what the brief actually asks for ("admin manages zones, assigns areas to zones") rather than solving a harder problem the brief didn't pose.
 
-- **What:** `zone_areas` — a flat pincode/locality-code → zone mapping
-  table, admin-managed, not geo-boundary polygons.
-- **Why:** no geocoding API dependency, no external-service reliability
-  risk, and admin extends coverage by adding a row, not drawing a shape.
-  Trivial to reason about and trivial to seed for a demo.
-- **Edge case:** an order whose pickup or drop area code isn't mapped to any
-  zone gets rejected at `422` (`resolve_zone()`) rather than the system
-  guessing or silently defaulting to some zone.
-- **If you have room:** worth one line on why this is *good enough* for the
-  brief's actual requirement ("admin manages zones, assigns areas to
-  zones") rather than a corner cut — the brief describes exactly this
-  mapping-table model.
+The one edge case worth naming: if a pickup or drop area code isn't mapped to any zone, `resolve_zone()` rejects the order with a 422 rather than guessing a zone or silently defaulting to one. An unserviceable address should fail loudly and immediately, not produce a wrong price or route to the wrong zone.
 
-## Auto-assignment logic (~200 words)
+## Auto-assignment logic
 
-- **What:** filter `agent_profiles` to the pickup zone + `is_available`,
-  pick whoever has gone longest without an assignment
-  (`last_assigned_at ASC NULLS FIRST`) — round robin, not first-match.
-- **Why not GPS/Haversine distance:** the brief says "current location **or**
-  zone" — that "or" is explicit permission to skip live location tracking
-  entirely. Zone + round robin doesn't depend on agents' phones reporting
-  accurate GPS, battery, or location permissions being granted, which makes
-  it more reliable for a v1 than it might first look like a corner cut.
-- **Fallback:** no available agent in the zone → order confirms anyway with
-  `assigned_agent_id = null`; not an error, since a zone temporarily having
-  nobody free is a normal operating condition, not an exceptional one.
-  Admin can retry (`POST /admin/orders/<id>/auto-assign`) or manually assign
-  once someone's free.
-- **If you have room — a concurrency detail that shows depth:** the
-  candidate query uses `FOR UPDATE SKIP LOCKED` on Postgres, so two orders
-  confirmed in the same zone within milliseconds of each other can't both
-  land on the same agent.
+Assignment filters `agent_profiles` to the order's pickup zone and `is_available = true`, then picks whichever agent has gone longest without a new assignment (`last_assigned_at` ascending, nulls first) — plain round robin, not first-match. I skipped GPS/Haversine distance ranking on purpose: the brief specifies "nearest available agent based on current location **or** zone," and that "or" is explicit license to use zone matching alone. Round robin also doesn't depend on an agent's phone reporting accurate GPS or having location permissions granted, which makes it more robust for a first version than a distance-based approach would have been.
 
-## Failed delivery handling (~200 words)
+If no agent is free in the zone, the order still confirms — `assigned_agent_id` stays null, treated as a normal operating state rather than an error, since a zone briefly running out of free agents is expected. An admin can retry assignment or assign manually once someone frees up. One implementation detail worth mentioning: the candidate query locks rows with `FOR UPDATE SKIP LOCKED`, so two orders confirmed in the same zone within milliseconds of each other can't race onto the same agent.
 
-- **What happens on failure:** agent marks the order `failed` through the
-  same `log_status_change()` path every status update uses; customer is
-  notified (email + SMS); the timeline stays intact.
-- **Reschedule flow:** customer submits a new date →
-  `reschedule_requests` row recorded against *that specific* failed attempt
-  (`failed_history_id`) → `auto_assign()` re-runs → if it succeeds, a new
-  `picked_up` history row is written. If nobody's free, the reschedule
-  request is still saved but the order honestly stays at `failed` rather
-  than claiming an agent has the package when none does.
-- **Why immutable history matters *here specifically*:** an order that
-  fails twice before eventually succeeding needs the *complete* attempt
-  history preserved — every failed attempt, every reschedule, every
-  re-assignment — not just a final "delivered" status that erases how it
-  got there. That's the concrete case the brief's "immutable tracking
-  history" requirement is actually protecting against, not an abstract
-  audit-trail nicety.
-- **Admin escape hatches:** manual assign and retry-auto-assign both also
-  close out a `failed` order's open reschedule request, so an admin isn't
-  blocked waiting on the customer to act first.
+## Failed delivery handling
 
----
+A failed delivery goes through the exact same `log_status_change()` path every other status update uses — the order is marked `failed`, the customer is notified over email and SMS, and the status timeline stays intact rather than being overwritten.
 
-## Before you submit
-
-- [ ] Read it out loud once — the bullets above are notes, not sentences;
-      make sure it reads as prose, not a list with the dashes removed.
-- [ ] Word count ≤ 800.
-- [ ] All four required topics present.
-- [ ] Delete this file's "Before you submit" section and the top disclaimer
-      once you're happy with it — they're scaffolding, not part of the
-      deliverable.
+The reschedule flow starts when the customer submits a new date: a `reschedule_requests` row is created against that specific failed attempt (linked via `failed_history_id`, since an order can fail more than once before it succeeds), auto-assignment re-runs, and if it finds someone, a new `picked_up` history entry is written to mark re-entry into the delivery pipeline. If it doesn't, the reschedule request is still saved — the customer's ask isn't lost — but the order honestly stays at `failed` rather than claiming an agent is holding a package nobody actually has. Immutable history matters most exactly here: an order that fails, gets rescheduled, and fails again needs every attempt preserved, not collapsed into a single final status, or the delivery record stops meaning anything. Manual assignment and the admin auto-assign retry both close out an open reschedule request the same way, so a stuck order isn't left waiting on the customer to act again before an admin can resolve it.

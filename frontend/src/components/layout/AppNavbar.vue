@@ -26,6 +26,7 @@ function logout() {
         </template>
         <template v-else-if="auth.role === 'admin'">
           <RouterLink class="nav-link" to="/admin/orders">All Orders</RouterLink>
+          <RouterLink class="nav-link" to="/admin/staff">Staff</RouterLink>
           <RouterLink class="nav-link" to="/admin/zones">Zones</RouterLink>
           <RouterLink class="nav-link" to="/admin/rate-cards">Rate Cards</RouterLink>
           <RouterLink class="nav-link" to="/admin/cod-config">COD Config</RouterLink>
