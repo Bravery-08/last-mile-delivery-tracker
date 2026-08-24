@@ -38,6 +38,22 @@ class ProductionConfig(BaseConfig):
     SQLALCHEMY_DATABASE_URI = os.environ.get("DATABASE_URL")
     DEBUG = False
     REDIS_URL = os.environ.get("REDIS_URL")
+    # Render's free (Hobby) plan only allows Web Services, Postgres, and Key
+    # Value -- Background Workers need at least the paid Starter tier. With
+    # no separate worker process to consume the queue, notify.delay() would
+    # just pile up in Redis forever and no notification would ever send.
+    #
+    # Setting CELERY_TASK_ALWAYS_EAGER=true runs notify() synchronously, in
+    # the same web-service request that triggered it, instead of dispatching
+    # to a worker -- the exact same code path TestingConfig below already
+    # exercises across the whole test suite. The trade-off: a status-update
+    # or order-confirm request now also waits on the email/SMS send before
+    # responding, which is the coupling the original phase-7 design (see the
+    # system design write-up) deliberately queued around. That's a
+    # reasonable trade for $0/month; unset this env var (and deploy a real
+    # worker service) once you're on a paid plan and want it decoupled again.
+    CELERY_TASK_ALWAYS_EAGER = os.environ.get("CELERY_TASK_ALWAYS_EAGER", "false").lower() == "true"
+    CELERY_TASK_EAGER_PROPAGATES = CELERY_TASK_ALWAYS_EAGER
 
 
 config_by_name = {

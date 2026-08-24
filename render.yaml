@@ -1,16 +1,31 @@
 # Render Blueprint -- New > Blueprint in the Render dashboard, point it at
-# this repo, and it provisions the web service, the worker service, and a
-# managed Redis instance together in one sync. That's the whole point of
-# having this file: a bare Procfile can only ever describe *one* Render
-# service, so the worker is the one everyone forgets to add by hand --
-# see the implementation plan's "Deploy" section.
+# this repo, and it provisions the web service and a managed Redis instance
+# together in one sync.
+#
+# There is deliberately no `type: worker` service here. Render's free
+# (Hobby) plan only allows Web Services, Postgres, and Key Value as free
+# instance types -- Background Workers need at least the paid Starter tier
+# ($7/mo). A blueprint that includes one will fail to sync on a free
+# workspace with "service type is not available for this plan".
+#
+# Instead, CELERY_TASK_ALWAYS_EAGER=true below makes notify() run
+# synchronously inside the web service's own request handling instead of
+# being dispatched to a separate worker -- see app/config.py's
+# ProductionConfig for the full trade-off. If you later move to a paid plan
+# and want notifications decoupled from the request/response cycle again,
+# remove that env var and add back a `type: worker` service running
+# `celery -A celery_worker.celery worker --loglevel=info`.
+#
+# Redis is kept even though eager mode never touches it, specifically so
+# that upgrade path stays a one-line change instead of provisioning a new
+# resource later. It costs nothing extra to leave it running.
 #
 # Postgres is deliberately NOT defined here. Render's own free Postgres tier
 # expires after a fixed window; Supabase or Neon give a persistent free tier
-# instead, so DATABASE_URL is a `sync: false` var on both services below --
-# paste the same Supabase/Neon connection string into each service's
-# dashboard after the first sync (see backend/README.md's "Deploying" section
-# for the exact steps and the pooled-vs-direct connection-string note).
+# instead, so DATABASE_URL is a `sync: false` var below -- paste the
+# Supabase/Neon connection string in from the dashboard after the first sync
+# (see backend/README.md's "Deploying" section for the exact steps and the
+# pooled-vs-direct connection-string note).
 #
 # `sync: false` vars are never read from this file -- Render just reserves
 # the key and asks you to fill in the value from its dashboard, so nothing
@@ -32,45 +47,13 @@ services:
       - key: DATABASE_URL
         sync: false            # Supabase/Neon connection string (direct, not pooled)
       - key: JWT_SECRET_KEY
-        generateValue: true    # Render generates this once; copy it into the worker below too
+        generateValue: true
       - key: FLASK_ENV
         value: production
       - key: FRONTEND_URL
         sync: false            # your Vercel domain, comma-separated if more than one
-      - key: EMAIL_PROVIDER
-        value: brevo
-      - key: EMAIL_FROM
-        sync: false
-      - key: EMAIL_FROM_NAME
-        sync: false
-      - key: BREVO_API_KEY
-        sync: false
-      - key: SMS_PROVIDER
-        value: fast2sms
-      - key: FAST2SMS_API_KEY
-        sync: false
-      - key: NOTIFY_DRY_RUN
-        value: "false"
-      - key: REDIS_URL
-        fromService:
-          type: keyvalue
-          name: delivery-tracker-redis
-          property: connectionString
-
-  - type: worker
-    name: delivery-tracker-worker
-    runtime: python
-    rootDir: backend
-    plan: free
-    buildCommand: pip install -r requirements.txt
-    startCommand: celery -A celery_worker.celery worker --loglevel=info
-    envVars:
-      - key: DATABASE_URL
-        sync: false            # same value as the web service above
-      - key: JWT_SECRET_KEY
-        sync: false            # same value Render generated for the web service above
-      - key: FLASK_ENV
-        value: production
+      - key: CELERY_TASK_ALWAYS_EAGER
+        value: "true"           # see the block comment above -- remove this once you run a real worker
       - key: EMAIL_PROVIDER
         value: brevo
       - key: EMAIL_FROM
